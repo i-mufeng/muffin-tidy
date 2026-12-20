@@ -1,8 +1,10 @@
-use std::path::PathBuf;
-use serde::{Deserialize, Serialize};
+use anyhow::{Context, ensure};
 use clap::Parser;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
 pub enum LogFormat {
     Text,
     Json,
@@ -30,59 +32,60 @@ pub struct Cli {
     pub target: Option<PathBuf>,
 
     /// 配置文件路径（TOML 格式）
-    #[arg(short, long, default_value = "mtidy.toml")]
-    pub config: PathBuf,
+    #[arg(short, long)]
+    pub config: Option<PathBuf>,
 
     /// 日志等级
-    #[arg(long, default_value = "info", env = "MTIDY_LOG")]
-    pub log_level: String,
+    #[arg(long, env = "MTIDY_LOG")]
+    pub log_level: Option<String>,
 
     /// 日志格式：text | json
-    #[arg(long, default_value = "text")]
-    pub log_format: LogFormat,
+    #[arg(long)]
+    pub log_format: Option<LogFormat>,
 
     /// 日志输出文件路径
     #[arg(long)]
     pub log_file: Option<PathBuf>,
 
     /// 试运行模式
-    #[arg(long, default_value_t = false)]
-    pub dry_run: bool,
+    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    pub dry_run: Option<bool>,
 
     /// 跳过去重检查
-    #[arg(long, default_value_t = false)]
-    pub no_dedup: bool,
+    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    pub no_dedup: Option<bool>,
 
     /// 跳过目标冲突检测（目标存在同名文件时直接加序号，不比较内容）
-    #[arg(long, default_value_t = false)]
-    pub no_conflict_check: bool,
+    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    pub no_conflict_check: Option<bool>,
 
     /// 递归扫描子目录
-    #[arg(long, default_value_t = true)]
-    pub recursive: bool,
+    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    pub recursive: Option<bool>,
 
     /// 最大递归深度（0 = 不限制）
-    #[arg(long, default_value_t = 0)]
-    pub max_depth: usize,
+    #[arg(long)]
+    pub max_depth: Option<usize>,
 
     /// 是否包含隐藏文件/目录
-    #[arg(long, default_value_t = false)]
-    pub include_hidden: bool,
+    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    pub include_hidden: Option<bool>,
 
     /// 并行线程数（0 = 自动）
-    #[arg(long, default_value_t = 0)]
-    pub threads: usize,
+    #[arg(long)]
+    pub threads: Option<usize>,
 
     /// 显示进度条
-    #[arg(long, default_value_t = true)]
-    pub progress: bool,
+    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    pub progress: Option<bool>,
 
     /// 导出后输出汇总报告
-    #[arg(long, default_value_t = true)]
-    pub summary: bool,
+    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    pub summary: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct LogConfig {
     pub level: String,
     pub format: LogFormat,
@@ -106,6 +109,7 @@ impl Default for LogConfig {
 // ── TOML 配置文件结构 ──────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
 pub struct FileConfig {
     #[serde(default)]
     pub general: GeneralConfig,
@@ -120,6 +124,7 @@ pub struct FileConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct GeneralConfig {
     pub recursive: bool,
     pub max_depth: usize,
@@ -130,23 +135,25 @@ pub struct GeneralConfig {
 
 impl Default for GeneralConfig {
     fn default() -> Self {
-        Self { recursive: true, max_depth: 0, include_hidden: false, threads: 0, dry_run: false }
+        Self {
+            recursive: true,
+            max_depth: 0,
+            include_hidden: false,
+            threads: 0,
+            dry_run: false,
+        }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ExportConfig {
     pub no_dedup: bool,
     pub no_conflict_check: bool,
 }
 
-impl Default for ExportConfig {
-    fn default() -> Self {
-        Self { no_dedup: false, no_conflict_check: false }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
 pub struct FiltersConfig {
     pub include_extensions: Vec<String>,
     pub exclude_extensions: Vec<String>,
@@ -155,6 +162,7 @@ pub struct FiltersConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct LivePhotoConfig {
     pub enabled: bool,
     pub match_by_content_id: bool,
@@ -164,26 +172,26 @@ pub struct LivePhotoConfig {
 
 impl Default for LivePhotoConfig {
     fn default() -> Self {
-        Self { enabled: true, match_by_content_id: true, match_by_filename: true, android_motion_photo: true }
+        Self {
+            enabled: true,
+            match_by_content_id: true,
+            match_by_filename: true,
+            android_motion_photo: true,
+        }
     }
 }
 
 impl FileConfig {
-    /// 从 TOML 文件加载配置，文件不存在时返回默认值
-    pub fn load(path: &PathBuf) -> Self {
-        if !path.exists() {
-            return Self::default();
-        }
-        match std::fs::read_to_string(path) {
-            Ok(content) => toml::from_str(&content).unwrap_or_else(|e| {
-                eprintln!("警告：配置文件解析失败（{}），使用默认配置", e);
-                Self::default()
-            }),
-            Err(e) => {
-                eprintln!("警告：无法读取配置文件（{}），使用默认配置", e);
-                Self::default()
+    pub fn load(explicit: Option<PathBuf>) -> anyhow::Result<Self> {
+        let optional = explicit.is_none();
+        let path = explicit.unwrap_or_else(|| PathBuf::from("mtidy.toml"));
+        let content = match std::fs::read_to_string(&path) {
+            Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
             }
-        }
+            other => other.with_context(|| format!("无法读取配置文件 {}", path.display()))?,
+        };
+        toml::from_str(&content).with_context(|| format!("配置文件解析失败 {}", path.display()))
     }
 }
 
@@ -209,7 +217,11 @@ impl RunConfig {
     /// 将 CLI 参数与配置文件合并，CLI 优先
     pub fn resolve(cli: Cli) -> anyhow::Result<Self> {
         // 解析位置参数
-        let (sources, target) = match (cli.positional.len(), cli.source.is_empty(), cli.target.as_ref()) {
+        let (sources, target) = match (
+            cli.positional.len(),
+            cli.source.is_empty(),
+            cli.target.as_ref(),
+        ) {
             // 位置参数：1 个 → target，source = cwd
             (1, true, None) => {
                 let target = cli.positional[0].clone();
@@ -233,29 +245,48 @@ impl RunConfig {
             }
         };
 
-        let file_cfg = FileConfig::load(&cli.config);
-
-        Ok(RunConfig {
+        let cfg = FileConfig::load(cli.config)?;
+        let dry_run = cli.dry_run.unwrap_or(cfg.general.dry_run);
+        let mut log = cfg.logging;
+        log.level = cli.log_level.unwrap_or(log.level);
+        log.format = cli.log_format.unwrap_or(log.format);
+        log.file = cli
+            .log_file
+            .or(log.file)
+            .filter(|p| !dry_run && !p.as_os_str().is_empty());
+        log.show_progress = cli.progress.unwrap_or(log.show_progress);
+        log.show_summary = cli.summary.unwrap_or(log.show_summary);
+        ensure!(
+            log.level
+                .parse::<tracing::level_filters::LevelFilter>()
+                .is_ok(),
+            "无效日志级别 {}",
+            log.level
+        );
+        ensure!(
+            cfg.filters.max_file_size == 0
+                || cfg.filters.min_file_size <= cfg.filters.max_file_size,
+            "文件大小范围无效"
+        );
+        let mut run = Self {
             sources,
             target,
-            log: LogConfig {
-                level: cli.log_level,
-                format: cli.log_format,
-                file: cli.log_file,
-                show_progress: cli.progress,
-                show_summary: cli.summary,
-            },
-            dry_run: if cli.dry_run { true } else { file_cfg.general.dry_run },
-            no_dedup: if cli.no_dedup { true } else { file_cfg.export.no_dedup },
-            no_conflict_check: if cli.no_conflict_check { true } else { file_cfg.export.no_conflict_check },
-            recursive: cli.recursive,
-            max_depth: cli.max_depth,
-            include_hidden: cli.include_hidden,
-            threads: if cli.threads > 0 { cli.threads } else { file_cfg.general.threads },
-            progress: cli.progress,
-            summary: cli.summary,
-            filters: file_cfg.filters,
-            livephoto: file_cfg.livephoto,
-        })
+            dry_run,
+            no_dedup: cli.no_dedup.unwrap_or(cfg.export.no_dedup),
+            no_conflict_check: cli
+                .no_conflict_check
+                .unwrap_or(cfg.export.no_conflict_check),
+            recursive: cli.recursive.unwrap_or(cfg.general.recursive),
+            max_depth: cli.max_depth.unwrap_or(cfg.general.max_depth),
+            include_hidden: cli.include_hidden.unwrap_or(cfg.general.include_hidden),
+            threads: cli.threads.unwrap_or(cfg.general.threads),
+            progress: log.show_progress,
+            summary: log.show_summary,
+            log,
+            filters: cfg.filters,
+            livephoto: cfg.livephoto,
+        };
+        crate::paths::validate(&mut run)?;
+        Ok(run)
     }
 }

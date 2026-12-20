@@ -1,10 +1,25 @@
+use crate::config::{FiltersConfig, LivePhotoConfig};
+use crate::media::{MediaFile, MediaType, format, livephoto, metadata};
+use anyhow::Result;
 use std::collections::HashMap;
 use std::path::Path;
-use anyhow::Result;
+use tracing::{debug, info, warn};
 use walkdir::WalkDir;
-use tracing::{info, warn, debug};
-use crate::config::{FiltersConfig, LivePhotoConfig};
-use crate::media::{MediaFile, MediaType, format, metadata, livephoto};
+
+fn is_hidden(entry: &walkdir::DirEntry) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x02;
+        if entry
+            .metadata()
+            .is_ok_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0)
+        {
+            return true;
+        }
+    }
+    entry.file_name().to_string_lossy().starts_with('.')
+}
 
 pub fn scan(
     source: &Path,
@@ -13,10 +28,8 @@ pub fn scan(
     include_hidden: bool,
     filters: &FiltersConfig,
     livephoto_cfg: &LivePhotoConfig,
-) -> Result<Vec<MediaFile>> {
-    // Normalize path: avoid Windows UNC prefix (\\?\) which breaks some APIs
-    let source = dunce::canonicalize(source)
-        .unwrap_or_else(|_| source.to_path_buf());
+) -> Result<(Vec<MediaFile>, u64)> {
+    let source = std::fs::canonicalize(source)?;
     info!(source = %source.display(), "开始扫描");
 
     let mut walker = WalkDir::new(&source);
@@ -28,21 +41,24 @@ pub fn scan(
 
     let mut files: Vec<MediaFile> = Vec::new();
 
-    for entry in walker.into_iter() {
+    let mut errors = 0;
+    for entry in walker
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| include_hidden || e.depth() == 0 || !is_hidden(e))
+    {
         let entry = match entry {
             Ok(e) => e,
-            Err(e) => { warn!(error = %e, "无法访问条目"); continue; }
+            Err(e) => {
+                errors += 1;
+                warn!(error = %e, "无法访问条目");
+                continue;
+            }
         };
 
         let path = entry.path();
-        if path.is_dir() { continue; }
-
-        if !include_hidden {
-            if entry.path().components().any(|c| {
-                c.as_os_str().to_str().map(|s| s.starts_with('.')).unwrap_or(false)
-            }) {
-                continue;
-            }
+        if !entry.file_type().is_file() {
+            continue;
         }
 
         let media_type = match format::detect_media_type(path) {
@@ -53,24 +69,37 @@ pub fn scan(
             }
         };
 
-        let file_size = match std::fs::metadata(path) {
-            Ok(m) => m.len(),
-            Err(e) => { warn!(path = %path.display(), error = %e, "无法读取文件元数据"); continue; }
-        };
+        let (file_size, modified) =
+            match std::fs::symlink_metadata(path).and_then(|m| Ok((m.len(), m.modified()?))) {
+                Ok(stamp) => stamp,
+                Err(e) => {
+                    errors += 1;
+                    warn!(path = %path.display(), error = %e, "无法读取文件元数据");
+                    continue;
+                }
+            };
 
         // Apply FiltersConfig
         {
-            let ext = path.extension()
+            let ext = path
+                .extension()
                 .and_then(|e| e.to_str())
                 .map(|e| e.to_lowercase())
                 .unwrap_or_default();
             if !filters.include_extensions.is_empty()
-                && !filters.include_extensions.iter().any(|e| e.to_lowercase() == ext)
+                && !filters
+                    .include_extensions
+                    .iter()
+                    .any(|e| e.to_lowercase() == ext)
             {
                 debug!(path = %path.display(), "跳过（扩展名不在白名单）");
                 continue;
             }
-            if filters.exclude_extensions.iter().any(|e| e.to_lowercase() == ext) {
+            if filters
+                .exclude_extensions
+                .iter()
+                .any(|e| e.to_lowercase() == ext)
+            {
                 debug!(path = %path.display(), "跳过（扩展名在黑名单）");
                 continue;
             }
@@ -84,24 +113,41 @@ pub fn scan(
             }
         }
 
+        if file_size == 0 {
+            errors += 1;
+            warn!(path = %path.display(), "跳过空文件");
+            continue;
+        }
+
         let (capture_time, time_source) = match metadata::extract_time(path) {
             Ok(t) => t,
-            Err(e) => { warn!(path = %path.display(), error = %e, "无法提取时间，跳过"); continue; }
+            Err(e) => {
+                errors += 1;
+                warn!(path = %path.display(), error = %e, "无法提取时间，跳过");
+                continue;
+            }
         };
 
         // Check Android Motion Photo and read XMP ContentIdentifier in one file read
-        let (is_motion_photo, xmp_content_id) = if matches!(media_type, MediaType::Img) && livephoto_cfg.enabled {
+        let (is_motion_photo, xmp_content_id) = if matches!(media_type, MediaType::Img)
+            && livephoto_cfg.enabled
+            && path.extension().is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().to_str(),
+                    Some("jpg" | "jpeg" | "jpe")
+                )
+            }) {
             livephoto::read_xmp_data(path)
         } else {
             (false, None)
         };
 
         // Read iOS ContentIdentifier from EXIF or XMP (XMP already read above)
-        let content_id = if matches!(media_type, MediaType::Img) {
-            metadata::read_content_identifier(path).or(xmp_content_id)
-        } else if matches!(media_type, MediaType::Vdo) {
-            // MOV files can also carry ContentIdentifier
+        let content_id = if livephoto_cfg.enabled && livephoto_cfg.match_by_content_id {
             metadata::read_content_identifier(path)
+                .or(xmp_content_id)
+                .map(|id| id.trim().to_ascii_lowercase())
+                .filter(|id| !id.is_empty())
         } else {
             None
         };
@@ -120,93 +166,104 @@ pub fn scan(
             capture_time,
             time_source,
             content_id,
-            is_motion_photo,
             live_pair: None,
             file_hash: None,
             file_size,
+            modified,
         });
     }
 
-    // Pair iOS Live Photos
-    pair_live_photos(&mut files, livephoto_cfg);
-
     info!(count = files.len(), "扫描完成");
-    Ok(files)
+    Ok((files, errors))
 }
 
-fn pair_live_photos(files: &mut Vec<MediaFile>, cfg: &LivePhotoConfig) {
+pub fn pair_live_photos(files: &mut [MediaFile], cfg: &LivePhotoConfig) {
     if !cfg.enabled {
         return;
     }
-
-    // Strategy 1: pair by ContentIdentifier
+    let mut by_id = HashMap::<String, Vec<usize>>::new();
     if cfg.match_by_content_id {
-    let mut by_content_id: HashMap<String, Vec<usize>> = HashMap::new();
-    for (i, f) in files.iter().enumerate() {
-        if let Some(id) = &f.content_id {
-            by_content_id.entry(id.clone()).or_default().push(i);
+        for (i, f) in files.iter().enumerate() {
+            if let Some(id) = &f.content_id {
+                by_id.entry(id.clone()).or_default().push(i);
+            }
+        }
+        for indices in by_id.values() {
+            pair_candidates(files, indices);
         }
     }
-
-    for (_id, indices) in &by_content_id {
-        if indices.len() < 2 { continue; }
-        // Find one image and one video in the group
-        let img_idx = indices.iter().find(|&&i| {
-            matches!(files[i].media_type, MediaType::Img)
-        });
-        let vdo_idx = indices.iter().find(|&&i| {
-            matches!(files[i].media_type, MediaType::Vdo)
-        });
-        if let (Some(&ii), Some(&vi)) = (img_idx, vdo_idx) {
-            let vdo_path = files[vi].source_path.clone();
-            let img_path = files[ii].source_path.clone();
-            files[ii].media_type = MediaType::Lpo;
-            files[ii].live_pair = Some(vdo_path);
-            files[vi].media_type = MediaType::Lpo;
-            files[vi].live_pair = Some(img_path);
-            debug!(img = %files[ii].source_path.display(), vdo = %files[vi].source_path.display(), "LivePhoto 配对成功 (ContentIdentifier)");
-        }
-    }
-    }
-
-    // Strategy 2: fallback — same directory, same stem, one image + one .mov
     if cfg.match_by_filename {
-    // Build a map: (parent, stem) -> indices
-    let mut by_stem: HashMap<(std::path::PathBuf, String), Vec<usize>> = HashMap::new();
-    for (i, f) in files.iter().enumerate() {
-        if f.live_pair.is_some() { continue; } // already paired
-        if let (Some(parent), Some(stem)) = (
-            f.source_path.parent(),
-            f.source_path.file_stem().and_then(|s| s.to_str()),
-        ) {
-            by_stem
-                .entry((parent.to_path_buf(), stem.to_lowercase()))
-                .or_default()
-                .push(i);
+        let mut by_name = HashMap::<_, Vec<usize>>::new();
+        for (i, f) in files.iter().enumerate() {
+            if f.media_type == MediaType::Lpo {
+                continue;
+            }
+            if f.media_type == MediaType::Vdo
+                && !f
+                    .source_path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("mov"))
+            {
+                continue;
+            }
+            if let (Some(parent), Some(stem)) = (f.source_path.parent(), f.source_path.file_stem())
+            {
+                by_name
+                    .entry((parent.to_path_buf(), stem.to_ascii_lowercase()))
+                    .or_default()
+                    .push(i);
+            }
+        }
+        for indices in by_name.values() {
+            // Multiple external copies of a pair can share an asset identifier.
+            // Accept a unique local pair only if both share the same ID or no ID is ambiguous.
+            let [a, b] = indices.as_slice() else {
+                continue;
+            };
+            if files[*a].content_id != files[*b].content_id
+                && indices
+                    .iter()
+                    .filter_map(|&i| files[i].content_id.as_ref())
+                    .any(|id| by_id.get(id).is_some_and(|c| c.len() > 1))
+            {
+                continue;
+            }
+            pair_candidates(files, indices);
         }
     }
+}
 
-    for (_key, indices) in &by_stem {
-        if indices.len() < 2 { continue; }
-        let img_idx = indices.iter().find(|&&i| {
-            matches!(files[i].media_type, MediaType::Img)
-        });
-        let vdo_idx = indices.iter().find(|&&i| {
-            let ext = files[i].source_path.extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_lowercase())
-                .unwrap_or_default();
-            ext == "mov"
-        });
-        if let (Some(&ii), Some(&vi)) = (img_idx, vdo_idx) {
-            let vdo_path = files[vi].source_path.clone();
-            let img_path = files[ii].source_path.clone();
-            files[ii].media_type = MediaType::Lpo;
-            files[ii].live_pair = Some(vdo_path);
-            files[vi].media_type = MediaType::Lpo;
-            files[vi].live_pair = Some(img_path);
-            debug!(img = %files[ii].source_path.display(), vdo = %files[vi].source_path.display(), "LivePhoto 配对成功 (文件名)");
-        }
+fn pair_candidates(files: &mut [MediaFile], indices: &[usize]) {
+    let [a, b] = indices else { return };
+    let (img, vid) = match (&files[*a].media_type, &files[*b].media_type) {
+        (MediaType::Img, MediaType::Vdo) => (*a, *b),
+        (MediaType::Vdo, MediaType::Img) => (*b, *a),
+        _ => return,
+    };
+    if matches!((&files[img].content_id,&files[vid].content_id),(Some(a),Some(b)) if a!=b) {
+        return;
     }
+    let exact = files[img].content_id.is_some() && files[img].content_id == files[vid].content_id;
+    if !exact
+        && !files[img]
+            .source_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "jpg" | "jpe" | "jpeg" | "heic" | "heif"
+                )
+            })
+    {
+        return;
     }
+    if !livephoto::valid_companion(&files[vid].source_path, exact) {
+        return;
+    }
+    files[img].live_pair = Some(files[vid].source_path.clone());
+    files[vid].live_pair = Some(files[img].source_path.clone());
+    files[img].media_type = MediaType::Lpo;
+    files[vid].media_type = MediaType::Lpo;
+    debug!(image=%files[img].source_path.display(),video=%files[vid].source_path.display(),"LivePhoto 配对成功");
 }

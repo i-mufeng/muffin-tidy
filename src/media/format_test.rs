@@ -1,14 +1,20 @@
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
     use crate::media::{MediaType, format::detect_media_type};
+    use std::path::Path;
 
     fn img(ext: &str) -> bool {
-        matches!(detect_media_type(Path::new(&format!("file.{}", ext))), Some(MediaType::Img))
+        matches!(
+            detect_media_type(Path::new(&format!("file.{}", ext))),
+            Some(MediaType::Img)
+        )
     }
 
     fn vdo(ext: &str) -> bool {
-        matches!(detect_media_type(Path::new(&format!("file.{}", ext))), Some(MediaType::Vdo))
+        matches!(
+            detect_media_type(Path::new(&format!("file.{}", ext))),
+            Some(MediaType::Vdo)
+        )
     }
 
     fn none(ext: &str) -> bool {
@@ -19,7 +25,7 @@ mod tests {
     fn image_extensions() {
         assert!(img("jpg"));
         assert!(img("jpeg"));
-        assert!(img("JPG"));   // case-insensitive
+        assert!(img("JPG")); // case-insensitive
         assert!(img("HEIC"));
         assert!(img("png"));
         assert!(img("dng"));

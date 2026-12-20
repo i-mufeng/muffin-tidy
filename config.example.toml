@@ -17,6 +17,7 @@ show_summary = true
 
 [export]
 no_dedup = false
+no_conflict_check = false       # 同名目标直接另取序号
 
 [filters]
 # 指定要包含的扩展名白名单（留空则全部支持的格式）

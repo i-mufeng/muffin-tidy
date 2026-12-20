@@ -1,11 +1,11 @@
-use std::path::PathBuf;
 use chrono::{DateTime, Local};
+use std::path::PathBuf;
 
 pub mod format;
-pub mod metadata;
-pub mod livephoto;
 #[cfg(test)]
 mod format_test;
+pub mod livephoto;
+pub mod metadata;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MediaType {
@@ -27,7 +27,6 @@ impl MediaType {
 #[derive(Debug, Clone)]
 pub enum TimeSource {
     ExifDateTime,
-    ExifGpsDate,
     FileModified,
     FileCreated,
 }
@@ -39,8 +38,20 @@ pub struct MediaFile {
     pub capture_time: DateTime<Local>,
     pub time_source: TimeSource,
     pub content_id: Option<String>,
-    pub is_motion_photo: bool,
     pub live_pair: Option<PathBuf>,
     pub file_hash: Option<String>,
     pub file_size: u64,
+    pub modified: std::time::SystemTime,
+}
+
+impl MediaFile {
+    pub fn check_version(&self) -> anyhow::Result<()> {
+        let meta = std::fs::symlink_metadata(&self.source_path)?;
+        anyhow::ensure!(
+            meta.is_file() && meta.len() == self.file_size && meta.modified()? == self.modified,
+            "扫描后源文件已变化 {}",
+            self.source_path.display()
+        );
+        Ok(())
+    }
 }
