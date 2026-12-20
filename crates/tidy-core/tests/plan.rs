@@ -77,6 +77,29 @@ fn member(src: &Path) -> Member<'_> {
 }
 
 #[test]
+fn failed_workspace_group_does_not_release_an_earlier_standalone_photo() {
+    let f = Fixture::new();
+    let photo = f.input.join("Photo.JPG");
+    let movie = f.input.join("Photo.MOV");
+    fs::write(&movie, b"video").unwrap();
+    let members = [member(&photo), member(&movie)];
+    let opts = Options {
+        policy: Policy::Workspace023,
+        naming: Naming::Flat,
+        compare: true,
+    };
+    let mut planner = Planner::default();
+    let first = planner.plan_copy(&f.dir, &members[..1], opts).unwrap();
+    f.seed("Photo.JPG", "image");
+    planner.record(&members[..1], &first).unwrap();
+    // A different group failed after another writer took the second slot.
+    f.seed("Photo-02.xmp", "unrelated");
+    planner.invalidate(&f.dir);
+    let pair = planner.plan_copy(&f.dir, &members, opts).unwrap();
+    f.expect(&pair, &[("Photo-03.JPG", false), ("Photo-03.MOV", false)]);
+}
+
+#[test]
 fn flat_exact_id_pair_preserves_distinct_names_and_shares_its_suffix() {
     let f = Fixture::new();
     let paths = [f.input.join("Photo.JPG"), f.input.join("Clip.MOV")];

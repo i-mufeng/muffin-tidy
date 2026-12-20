@@ -89,6 +89,7 @@ impl Series {
 
 #[derive(Default)]
 struct Index {
+    stale: bool,
     names: HashMap<String, Vec<PathBuf>>,
     numbers: HashMap<String, BTreeSet<u32>>,
     // Desktop groups reserve the stem, CLI groups become comparable slots.
@@ -258,6 +259,14 @@ impl Planner {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(Index::read(dir, policy)?),
         };
+        if index.stale {
+            // Reservations belong to completed workspace groups, not the
+            // directory snapshot. A standalone photo must never acquire a
+            // different group's movie after an unrelated write failed.
+            let mut fresh = Index::read(dir, policy)?;
+            fresh.reserved = std::mem::take(&mut index.reserved);
+            *index = fresh;
+        }
         if compare {
             let mut numbers = BTreeSet::new();
             for (path, item) in first.iter().zip(&series) {
@@ -320,6 +329,8 @@ impl Planner {
 
     /// Reload actual files after a partial write or an intervening writer.
     pub fn invalidate(&mut self, dir: &Path) {
-        self.dirs.remove(dir);
+        if let Some(index) = self.dirs.get_mut(dir) {
+            index.stale = true;
+        }
     }
 }
