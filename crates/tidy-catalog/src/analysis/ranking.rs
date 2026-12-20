@@ -101,6 +101,17 @@ pub(super) fn activate(conn: &Connection, key: &str) -> Result<()> {
     );
     trials::reset_models(conn, false)?;
     conn.execute("UPDATE analysis_models SET active=(model_key=?)", [key])?;
+    fence_work(conn)?;
+    Ok(())
+}
+
+/// Reject late work for an obsolete ranking without dropping already
+/// validated image descriptors. This update shares the model transaction.
+pub(super) fn fence_work(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "UPDATE analysis_settings SET fence=fence+1 WHERE singleton=1",
+        [],
+    )?;
     Ok(())
 }
 
@@ -176,10 +187,15 @@ pub(super) fn revalidate(conn: &Connection, events: &trials::Events) -> Result<(
         return Ok(());
     }
     let expected = dataset(conn, events)?.digest;
+    let mut removed = false;
     for (key, payload) in rows {
         if decode_model(&key, &payload).is_none_or(|m| m.evidence != expected) {
             conn.execute("DELETE FROM analysis_models WHERE model_key=?", [key])?;
+            removed = true;
         }
+    }
+    if removed {
+        fence_work(conn)?;
     }
     Ok(())
 }
@@ -304,6 +320,7 @@ impl Catalog {
                 serde_json::to_string(&model)?
             ],
         )?;
+        fence_work(&tx)?;
         save_receipt(&tx, "train_analysis", op, &request, &model.evaluation)?;
         tx.commit()?;
         Ok(model.evaluation)

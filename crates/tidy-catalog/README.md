@@ -57,6 +57,8 @@ mtidy-library upgrade INDEX MEDIA PLAN_DIGEST
 
 ## 离线候选与评测
 
+P9 的可选语义特征、缓存受理与 B/S/L 对照见[离线对照记录](SEMANTIC.md)。
+
 交互入口在桌面端。Rust 调用方可在展示建议前从中性浏览结果构造 [TrialPlan](src/analysis/trials.rs)。每个真实组是一条版本清单，`events` 可为空或与组数相等，相同编号合并拍摄事件，不能解除系统已有的关联。训练组必须恰好两张。开发集标注封存后可冻结一次 CPU 基线，测试集保持封存。先看推荐再打分只作为辅助反馈。升级前的历史曝光无法还原，旧模型停用并需重新评估。
 
 [候选](src/analysis/shortlist.rs) 使用现有评分，保留未评分成员。跨页明确范围只投影勾选成员。返回建议前先记录展示，`exposure_seq` 独立于 `change_seq`，备份还要比较 `charge_seq`。快照包含人工分组、事件、偏好和已封存的报告。恢复后无法获知截止时间之后的展示，旧事件不可用于新盲评，未完成试验失效。合成基线在 [vision-v1](../../tests/fixtures/vision-v1/)。

@@ -507,3 +507,362 @@ fn video_without_capture_time_keeps_the_entire_batch_in_one_partition() -> Resul
     assert!(open(&mut c, "train", &[&a[1..]]).is_err());
     Ok(())
 }
+
+fn semantic_event(
+    c: &mut Catalog,
+    name: &str,
+    features: &mut tidy_catalog::analysis::semantic::Features,
+) -> Result<Vec<Asset>> {
+    use tidy_catalog::analysis::semantic::Embedding;
+    let a = ingest(
+        c,
+        name,
+        &[
+            "a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg", "f.jpg", "g.jpg", "h.jpg", "i.jpg",
+            "j.jpg", "k.jpg",
+        ],
+    )?;
+    for (i, item) in a.iter().enumerate() {
+        analyze(
+            c,
+            item,
+            Some(&frame(127, 25 - i as u8)),
+            &Profile::default(),
+        )?;
+        // Scripted orthogonal descriptors. They are independent of the gold
+        // labels and deliberately do not measure encoder accuracy.
+        let mut vector = [0.; 384];
+        vector[match i {
+            4 => 1,
+            10 => 2,
+            _ => 0,
+        }] = 1.;
+        features.insert(
+            item.members[0].file_id.clone(),
+            Embedding::new(&"1".repeat(64), &vector)?,
+        );
+    }
+    Ok(a)
+}
+
+#[test]
+fn offline_semantic_ablation_uses_the_same_unassisted_frozen_events() -> Result<()> {
+    let (_temp, mut c) = library()?;
+    let mut features = Default::default();
+    let mut groups = vec![];
+    let gold = [0, 2, 3, 4, 10];
+    for i in 0..gold.len() {
+        groups.push(semantic_event(&mut c, &format!("dev-{i}"), &mut features)?);
+    }
+    let mut trial = open(
+        &mut c,
+        "dev",
+        &groups.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+    )?;
+    let key = trial.trial_id.clone();
+    assert!(c.saved_comparison(&key).is_err());
+    assert!(c.trial_comparison(&key, &features).is_err());
+    for (i, winner) in gold.into_iter().enumerate() {
+        let mut choice = label(&trial, i, "choose");
+        let first = groups[i][winner].asset_id.clone();
+        choice.first = Some(first.clone());
+        choice.required = vec![first];
+        trial = c.trial_choice(&id(), &choice)?;
+    }
+    // The manually pinned last frame must never change B, S or either L.
+    edit(
+        &mut c,
+        "pin",
+        &groups[0],
+        Some(groups[0][10].asset_id.clone()),
+    )?;
+    let before = c.change_seq()?;
+    assert!(c.saved_comparison(&key)?.is_none());
+    assert!(c.trial_comparison(&key, &Default::default()).is_err());
+    assert_eq!(before, c.change_seq()?);
+    assert!(c.saved_comparison(&key)?.is_none());
+    let result = c.trial_comparison(&key, &features)?;
+    assert_eq!(c.change_seq()?, before + 1);
+    assert_eq!(result.contracts, ["1".repeat(64)]);
+    assert_eq!((result.semantic_groups, result.fallback_groups), (5, 0));
+    assert!(!result.current_active);
+    assert_eq!(result.model_key, None);
+    assert_eq!(result.baseline, result.current);
+    assert_eq!(result.baseline, c.trial_report(&key, &Profile::default())?);
+    for (arm, metrics, hits) in [
+        ("B", &result.baseline, [true, true, true, false, false]),
+        ("S", &result.current, [true, true, true, false, false]),
+        (
+            "L-quality",
+            &result.quality_pool,
+            [true, true, false, true, false],
+        ),
+        (
+            "L-explore",
+            &result.explore_last,
+            [true, false, false, true, true],
+        ),
+    ] {
+        assert_eq!(
+            (metrics.events, metrics.groups, metrics.unscored),
+            (5, 5, 0)
+        );
+        assert_eq!(
+            (
+                metrics.compressed_hit_at_four.hits,
+                metrics.compressed_hit_at_four.total
+            ),
+            (3, 5)
+        );
+        assert_eq!((metrics.required_missed, metrics.required), (2, 5));
+        assert_eq!(
+            (
+                metrics.conditional_top1.hits,
+                metrics.conditional_top1.total
+            ),
+            (1, 3)
+        );
+        assert_eq!(
+            (metrics.end_to_end_top1.hits, metrics.end_to_end_top1.total),
+            (1, 5)
+        );
+        assert_eq!(
+            metrics
+                .details
+                .iter()
+                .map(|d| d.hit.unwrap())
+                .collect::<Vec<_>>(),
+            hits
+        );
+        println!(
+            "{arm}: Hit@4 {}/{}, required missed {}/{}, conditional {}/{}, Top1 {}/{}",
+            metrics.hit_at_four.hits,
+            metrics.hit_at_four.total,
+            metrics.required_missed,
+            metrics.required,
+            metrics.conditional_top1.hits,
+            metrics.conditional_top1.total,
+            metrics.end_to_end_top1.hits,
+            metrics.end_to_end_top1.total
+        );
+    }
+    let frozen = serde_json::to_value(&result)?;
+    assert_eq!(
+        serde_json::to_value(c.trial_comparison(&key, &Default::default())?)?,
+        frozen
+    );
+    assert_eq!(before + 1, c.change_seq()?);
+    edit(&mut c, "clear", &[], None)?;
+    assert_eq!(
+        serde_json::to_value(c.saved_comparison(&key)?.unwrap())?,
+        frozen
+    );
+    let backup = tempdir()?;
+    let snap = c.snapshot("semantic", backup.path())?;
+    for json_only in [false, true] {
+        let index = tempdir()?;
+        let media = tempdir()?;
+        let restored = Catalog::restore(
+            backup.path(),
+            &snap.digest,
+            index.path(),
+            media.path(),
+            json_only,
+        )?;
+        assert_eq!(
+            serde_json::to_value(restored.saved_comparison(&key)?.unwrap())?,
+            frozen
+        );
+    }
+    withdraw(&mut c, &trial)?;
+    assert!(c.saved_comparison(&key).is_err());
+    assert!(c.trial_comparison(&key, &features).is_err());
+    Ok(())
+}
+
+#[test]
+fn active_s03_and_partial_semantic_fallback_are_recorded_after_p8() -> Result<()> {
+    use tidy_catalog::analysis::semantic::{Strategy, diversify};
+    let (_temp, mut c) = library()?;
+    let p = Profile::default();
+    for n in 0..5 {
+        let pair = ingest(&mut c, &format!("rank-{n}"), &["a.jpg", "b.jpg"])?;
+        analyze(&mut c, &pair[0], Some(&frame(50, 14)), &p)?;
+        analyze(&mut c, &pair[1], Some(&frame(128, 49)), &p)?;
+        edit(
+            &mut c,
+            if n < 3 { "prefer" } else { "blind_prefer" },
+            &pair,
+            Some(pair[0].asset_id.clone()),
+        )?;
+    }
+    let query = Query::default();
+    let initial = c.vision_candidates(&query, &p)?.groups.remove(0);
+    let first = &initial.members[0].asset;
+    let file = &first.members[0].file_id;
+    let hash = c.file_digest(file)?;
+    let cache_key = "2".repeat(64);
+    let payload = "3".repeat(64);
+    let generation = c.vision_clear_generation()?;
+    let before = c.analysis_generation()?.1;
+    let commit = |c: &Catalog, fence| {
+        c.accept_vision_cache(file, &hash, &cache_key, &payload, fence, generation)
+    };
+    let accepted =
+        |c: &Catalog| c.vision_cache_accepted(file, &hash, &cache_key, &payload, generation);
+    commit(&c, before)?;
+    let operation = id();
+    let candidate = c.train_analysis(&operation, c.change_seq()?, &p)?;
+    assert!(candidate.eligible);
+    let trained = c.analysis_generation()?.1;
+    assert_eq!(trained, before + 1);
+    c.train_analysis(&operation, c.change_seq()?, &p)?;
+    assert_eq!(trained, c.analysis_generation()?.1);
+    assert!(commit(&c, before).is_err());
+    assert!(accepted(&c)?);
+    let pending = c.vision_candidates(&query, &p)?.groups.remove(0);
+    assert_ne!(pending.snapshot_id, initial.snapshot_id);
+    edit(&mut c, "activate", &[], candidate.candidate_id.clone())?;
+    assert_eq!(trained + 1, c.analysis_generation()?.1);
+    assert!(commit(&c, trained).is_err());
+    assert!(accepted(&c)?);
+    assert!(
+        c.vision_swap(&query, &p, &pending.snapshot_id, &[revision(first)])
+            .is_err()
+    );
+    let mut features = Default::default();
+    let a = semantic_event(&mut c, "one", &mut features)?;
+    let b = semantic_event(&mut c, "two", &mut features)?;
+    let trial = open(&mut c, "dev", &[&a, &b])?;
+    let mut choose = label(&trial, 0, "choose");
+    choose.first = Some(a[10].asset_id.clone());
+    let trial = c.trial_choice("one", &choose)?;
+    let mut choose = label(&trial, 1, "choose");
+    choose.first = Some(b[10].asset_id.clone());
+    let trial = c.trial_choice("two", &choose)?;
+    let id = trial.trial_id;
+    let baseline = c.trial_report(&id, &p)?;
+    // Ordinary decisions after P8 do not shrink the pool or relabel the gold.
+    c.apply_decision(
+        "star",
+        &[Change {
+            asset_id: a[0].asset_id.clone(),
+            asset_rev: a[0].asset_rev,
+            decision_rev: a[0].decision_rev,
+            action: "favorite".into(),
+            rating: None,
+        }],
+    )?;
+    let exposure = c.stats()?.exposure_seq;
+    features.remove(&b[5].members[0].file_id);
+    let result = c.trial_comparison(&id, &features)?;
+    assert_eq!(c.stats()?.exposure_seq, exposure);
+    assert_eq!(result.baseline.compressed_hit_at_four.total, 2);
+    assert_eq!(result.quality_pool.compressed_hit_at_four.total, 2);
+    assert_eq!(result.current.details[1], result.quality_pool.details[1]);
+    assert_eq!(result.current.details[1], result.explore_last.details[1]);
+    assert_eq!((result.semantic_groups, result.fallback_groups), (1, 1));
+    assert_eq!(result.model_key, candidate.candidate_id);
+    assert!(result.current_active);
+    assert_eq!(result.baseline, baseline);
+    assert_eq!(result.current.end_to_end_top1.hits, 2);
+    assert_eq!(result.baseline.end_to_end_top1.hits, 0);
+    let mut page = c.vision_candidates(&query, &p)?;
+    let projected = page
+        .groups
+        .iter_mut()
+        .find(|g| g.candidates.contains(&a[0].asset_id))
+        .unwrap();
+    assert_eq!(projected.members[0].asset.asset_id, a[10].asset_id);
+    assert_eq!(
+        projected.members.last().unwrap().asset.asset_id,
+        a[0].asset_id
+    );
+    // S03 prefers the last frame. Keep it and the technical best. The
+    // fillers still come from the first *six technical* scores, not S03's top six.
+    assert!(diversify(projected, &features, Strategy::QualityPool));
+    let ids = |order: [usize; 4]| order.map(|i| a[i].asset_id.clone());
+    assert_eq!(projected.candidates, ids([0, 10, 4, 5]));
+    assert!(diversify(projected, &features, Strategy::ExploreLast));
+    assert_eq!(projected.candidates, ids([0, 10, 4, 9]));
+    assert_eq!(
+        result.quality_pool.end_to_end_top1,
+        result.current.end_to_end_top1
+    );
+    Ok(())
+}
+
+#[test]
+fn semantic_inputs_use_scored_algorithm_groups_without_gold_or_manual_boundaries() -> Result<()> {
+    let (_temp, mut c) = library()?;
+    let mut features = Default::default();
+    let a = semantic_event(&mut c, "one", &mut features)?;
+    let tiny = ingest(
+        &mut c,
+        "tiny",
+        &["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"],
+    )?;
+    for (i, item) in tiny.iter().enumerate() {
+        analyze(
+            &mut c,
+            item,
+            (i < 4).then(|| frame(127, 25)).as_ref(),
+            &Profile::default(),
+        )?;
+    }
+    let t = open(&mut c, "dev", &[&a[..5], &a[5..], &tiny])?;
+    let key = t.trial_id.clone();
+    assert!(c.comparison_inputs(&key).is_err());
+    let t = c.trial_choice("1", &label(&t, 0, "skip"))?;
+    let t = c.trial_choice("2", &label(&t, 1, "choose"))?;
+    c.trial_choice("3", &label(&t, 2, "none"))?;
+    assert!(c.comparison_inputs(&key).is_err());
+    edit(&mut c, "split", &a, None)?;
+    let baseline = c.trial_report(&key, &Profile::default())?;
+    edit(&mut c, "pause", &[], None)?;
+    assert!(c.comparison_inputs(&key).is_err());
+    edit(&mut c, "resume", &[], None)?;
+    let before = (c.stats()?.exposure_seq, c.change_seq()?);
+    let inputs = c.comparison_inputs(&key)?;
+    assert_eq!(inputs, vec![a]);
+    assert_eq!(before, (c.stats()?.exposure_seq, c.change_seq()?));
+    let result = c.trial_comparison(&key, &features)?;
+    assert_eq!(result.baseline, baseline);
+    assert_eq!(result.semantic_groups, 1);
+    assert_eq!(result.quality_pool.skipped, 1);
+    assert_eq!(result.quality_pool.no_qualified, 1);
+    assert!(c.comparison_inputs(&key).is_err());
+    Ok(())
+}
+
+#[test]
+fn semantic_evaluation_never_unseals_test_or_uses_rejected_development_members() -> Result<()> {
+    let (_temp, mut c) = library()?;
+    let mut features = Default::default();
+    for split in ["test", "dev"] {
+        let a = semantic_event(&mut c, split, &mut features)?;
+        let trial = open(&mut c, split, &[&a])?;
+        let trial = c.trial_choice(&id(), &label(&trial, 0, "choose"))?;
+        let key = trial.trial_id;
+        if split == "dev" {
+            c.trial_report(&key, &Profile::default())?;
+            c.apply_decision(
+                &id(),
+                &[Change {
+                    asset_id: a[0].asset_id.clone(),
+                    asset_rev: a[0].asset_rev,
+                    decision_rev: a[0].decision_rev,
+                    action: "reject".into(),
+                    rating: None,
+                }],
+            )?;
+        } else {
+            assert!(c.saved_comparison(&key).is_err());
+        }
+        let version = c.change_seq()?;
+        assert!(c.comparison_inputs(&key).is_err());
+        assert!(c.trial_comparison(&key, &features).is_err());
+        assert_eq!(c.change_seq()?, version);
+    }
+    Ok(())
+}

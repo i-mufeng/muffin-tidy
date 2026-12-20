@@ -161,6 +161,7 @@ pub struct Evaluation {
 pub mod evaluation;
 mod grouping;
 mod ranking;
+pub mod semantic;
 pub mod shortlist;
 pub mod trials;
 mod visual;
@@ -352,6 +353,7 @@ impl Catalog {
                         tx.execute_batch("DELETE FROM analysis_models; UPDATE analysis_settings SET fence=fence+1;")?;
                         if action == "clear" {
                             tx.execute("DELETE FROM analysis_cache", [])?;
+                            tx.execute("UPDATE ai_clear_history SET clear_generation=clear_generation+1 WHERE singleton=1", [])?;
                         }
                     }
                     _ => unreachable!(),
@@ -374,7 +376,9 @@ impl Catalog {
                     params![a.asset_id,a.asset_rev,b.asset_id,b.asset_rev,chosen==&a.asset_id,action=="blind_prefer",ms,version])?;
                 ensure!(changed == 1, "同一对照片不能切换训练与盲评用途");
                 // Old evaluations never justify a model after a label is changed.
-                tx.execute("DELETE FROM analysis_models", [])?;
+                if tx.execute("DELETE FROM analysis_models", [])? > 0 {
+                    ranking::fence_work(&tx)?;
+                }
             }
             "false_match" | "missed_match" => {
                 ensure!(count >= 2, "请至少选择两个成员进行反馈");

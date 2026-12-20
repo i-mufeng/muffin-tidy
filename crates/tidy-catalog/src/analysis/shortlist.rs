@@ -27,6 +27,9 @@ pub struct CandidateGroup {
     /// mutates this token, the displayed score, or any evaluation evidence.
     pub snapshot_id: String,
     pub candidates: Vec<String>,
+    /// Protected prefix: explicit choices, visible pin and score winners.
+    #[serde(default)]
+    pub priority: usize,
     pub unscored: usize,
     pub review_hint: bool,
     pub members: Vec<CandidateMember>,
@@ -95,7 +98,12 @@ fn exclusion(asset: &Asset, decoded: bool, cached: bool) -> Option<String> {
     Some(message.into())
 }
 
-fn include(members: &mut [CandidateMember], picks: &mut Vec<String>, i: usize, reason: &str) {
+pub(super) fn include(
+    members: &mut [CandidateMember],
+    picks: &mut Vec<String>,
+    i: usize,
+    reason: &str,
+) {
     let m = &mut members[i];
     if picks.len() < LIMIT && m.selection.is_none() {
         picks.push(m.asset.asset_id.clone());
@@ -185,7 +193,7 @@ fn project(rows: &[Row], group: Group, personal: bool) -> Result<CandidateGroup>
         })
         .collect::<Vec<_>>();
     let unscored = members.iter().filter(|m| m.score.is_none()).count();
-    let (candidates, review_hint) = select(&mut members, pinned_id.as_deref(), personal);
+    let (candidates, review_hint, priority) = select(&mut members, pinned_id.as_deref(), personal);
     Ok(CandidateGroup {
         group_id: original.group_id,
         manual: original.manual,
@@ -193,6 +201,7 @@ fn project(rows: &[Row], group: Group, personal: bool) -> Result<CandidateGroup>
         pinned_id,
         snapshot_id: String::new(),
         candidates,
+        priority,
         unscored,
         review_hint,
         members,
@@ -203,7 +212,7 @@ fn select(
     members: &mut [CandidateMember],
     pinned_id: Option<&str>,
     personal: bool,
-) -> (Vec<String>, bool) {
+) -> (Vec<String>, bool, usize) {
     annotate(members, pinned_id);
     let mut picks = Vec::new();
     // Assembly already sorts by display score, then capture time and ID.
@@ -242,10 +251,11 @@ fn select(
             include(members, &mut picks, i, "个人首选");
         }
     }
+    let priority = picks.len();
     for i in ranked.into_iter().take(LIMIT) {
         include(members, &mut picks, i, "本地排序补位");
     }
-    (picks, review_hint)
+    (picks, review_hint, priority)
 }
 
 impl CandidateGroup {
@@ -280,21 +290,52 @@ impl CandidateGroup {
             include(&mut self.members, &mut self.candidates, i, "人工选择");
         }
         // Preserve each remaining slot's original priority and explanation.
-        for id in automatic {
+        let original_priority = self.priority;
+        self.priority = self.candidates.len();
+        for (ordinal, id) in automatic.into_iter().enumerate() {
             let i = self
                 .members
                 .iter()
                 .position(|m| m.asset.asset_id == id)
                 .context("自动候选已变化")?;
             include(&mut self.members, &mut self.candidates, i, &reasons[&id]);
+            if ordinal < original_priority {
+                self.priority = self.candidates.len();
+            }
         }
         Ok(())
     }
 }
 
+#[derive(Clone, Copy)]
+enum Projection<'a> {
+    Page,
+    Swap(&'a str, &'a [Revision]),
+    Frozen(&'a [String], &'a HashMap<String, Vec<Revision>>),
+}
+
 impl Catalog {
     pub fn vision_candidates(&self, query: &Query, profile: &Profile) -> Result<CandidatePage> {
-        self.candidate_page(query, profile, None)
+        self.candidate_page(query, profile, Projection::Page)
+    }
+
+    /// Revalidate exactly one ordered page, including all manual priorities,
+    /// in a single grouping pass. A stale page never exposes the replacement
+    /// groups or commits a partial result for the remaining snapshots.
+    pub fn vision_page_with_preferences(
+        &self,
+        query: &Query,
+        profile: &Profile,
+        anchors: &[String],
+        preferred: &HashMap<String, Vec<Revision>>,
+    ) -> Result<Vec<CandidateGroup>> {
+        ensure!(
+            !anchors.is_empty() && anchors.len() <= query.limit && preferred.len() <= anchors.len(),
+            "请核对候选页面范围"
+        );
+        Ok(self
+            .candidate_page(query, profile, Projection::Frozen(anchors, preferred))?
+            .groups)
     }
 
     /// Read-only projection of a cross-page selection. Group using the entire
@@ -369,7 +410,7 @@ impl Catalog {
             (1..=LIMIT).contains(&selected.len()),
             "请明确选择 1–4 个成员"
         );
-        self.candidate_page(query, profile, Some((snapshot_id, selected)))?
+        self.candidate_page(query, profile, Projection::Swap(snapshot_id, selected))?
             .groups
             .pop()
             .context("候选组已变化，请刷新")
@@ -379,7 +420,7 @@ impl Catalog {
         &self,
         query: &Query,
         profile: &Profile,
-        swap: Option<(&str, &[Revision])>,
+        projection: Projection<'_>,
     ) -> Result<CandidatePage> {
         self.check_roots()?;
         profile.validate()?;
@@ -404,7 +445,7 @@ impl Catalog {
         );
         let mut visible = Vec::new();
         for (index, g) in groups.into_iter().enumerate() {
-            if let Some((_, selected)) = swap {
+            if let Projection::Swap(_, selected) = projection {
                 if !g
                     .indices
                     .iter()
@@ -423,13 +464,34 @@ impl Catalog {
                 .map(|m| self.file_digest(&m.file_id))
                 .collect::<Result<Vec<_>>>()?;
             view.snapshot_id = digest(&serde_json::to_vec(&(&scope, &view, hashes))?);
-            if let Some((snapshot, selected)) = swap {
+            if let Projection::Swap(snapshot, selected) = projection {
                 ensure!(view.snapshot_id == snapshot, "候选组已变化，请刷新");
                 view.replace(self, selected)?;
             }
             visible.push(view);
         }
-        ensure!(swap.is_none() || visible.len() == 1, "候选组不在当前筛选内");
+        match projection {
+            Projection::Swap(..) => ensure!(visible.len() == 1, "候选组不在当前筛选内"),
+            Projection::Frozen(anchors, preferred) => {
+                ensure!(
+                    visible.iter().map(|g| &g.snapshot_id).eq(anchors),
+                    "分组已变化，请刷新"
+                );
+                ensure!(
+                    preferred
+                        .iter()
+                        .all(|(key, rows)| anchors.contains(key)
+                            && (1..=LIMIT).contains(&rows.len())),
+                    "优先项必须来自可见组，每组 1–4 项"
+                );
+                for group in &mut visible {
+                    if let Some(selected) = preferred.get(&group.snapshot_id) {
+                        group.replace(self, selected)?;
+                    }
+                }
+            }
+            Projection::Page => {}
+        }
         trials::reveal(
             &tx,
             visible
@@ -456,40 +518,61 @@ pub(crate) fn trial_predictions(
     ids: &HashSet<String>,
     profile: &Profile,
 ) -> Result<Vec<Prediction>> {
+    Ok(predictions(&trial_views(conn, ids, profile, None)?))
+}
+
+pub(super) fn trial_views(
+    conn: &Connection,
+    ids: &HashSet<String>,
+    profile: &Profile,
+    weights: Option<[f64; 3]>,
+) -> Result<Vec<CandidateGroup>> {
     profile.validate()?;
     let mut assets = ids
         .iter()
         .map(|id| current_asset(conn, id))
         .collect::<Result<Vec<_>>>()?;
     assets.sort_by(|a, b| a.asset_id.cmp(&b.asset_id));
-    let (rows, groups) = group_rows(conn, assets, profile, None, false)?;
+    let (rows, groups) = group_rows(conn, assets, profile, weights, false)?;
     groups
         .into_iter()
-        .map(|group| {
-            let view = project(&rows, group, false)?;
+        .map(|group| project(&rows, group, weights.is_some()))
+        .collect()
+}
+
+pub(super) fn predictions(views: &[CandidateGroup]) -> Vec<Prediction> {
+    views
+        .iter()
+        .map(|view| {
+            // Candidate slot order protects the technical winner. The actual
+            // ranking can still prefer a different shortlisted member.
             let winner = view
-                .candidates
-                .first()
-                .filter(|id| {
-                    let mut selected = view.members.iter().filter(|m| m.asset.asset_id == **id);
-                    let still = selected.next().and_then(|m| primary(&m.asset));
+                .members
+                .iter()
+                .find(|m| view.candidates.contains(&m.asset.asset_id))
+                .filter(|winner| {
+                    let still = semantic::still_id(winner);
                     // No keyframes in this protocol. An identical cover is insufficient
                     // evidence of which motion clip should win.
                     view.members
                         .iter()
-                        .filter(|m| m.excluded.is_none() && primary(&m.asset) == still)
+                        .filter(|m| m.excluded.is_none() && semantic::still_id(m) == still)
                         .count()
                         == 1
                 })
-                .cloned();
-            Ok(Prediction {
-                group_id: view.group_id,
-                members: view.members.into_iter().map(|m| m.asset.asset_id).collect(),
-                candidates: view.candidates,
+                .map(|m| m.asset.asset_id.clone());
+            Prediction {
+                group_id: view.group_id.clone(),
+                members: view
+                    .members
+                    .iter()
+                    .map(|m| m.asset.asset_id.clone())
+                    .collect(),
+                candidates: view.candidates.clone(),
                 winner,
                 unscored: view.unscored,
                 ..Prediction::default()
-            })
+            }
         })
         .collect()
 }
@@ -543,7 +626,7 @@ mod tests {
             image("b", "cover", "clip", 80., 80.),
             image("c", "cover", "other", 80., 80.),
         ];
-        let (picks, hint) = select(&mut members, Some("b"), false);
+        let (picks, hint, _) = select(&mut members, Some("b"), false);
         assert_eq!(picks, ["b", "c"]);
         assert!(hint);
         assert_eq!(members[0].duplicate_of.as_deref(), Some("b"));
@@ -565,7 +648,7 @@ mod tests {
             image("a", "5", "5", 20., 90.),
             image("pin", "6", "6", 10., 20.),
         ];
-        let (picks, hint) = select(&mut members, Some("pin"), true);
+        let (picks, hint, _) = select(&mut members, Some("pin"), true);
         assert_eq!(picks, ["pin", "a", "personal", "b"]);
         assert!(hint);
         assert_eq!(members[0].selection.as_deref(), Some("个人首选"));

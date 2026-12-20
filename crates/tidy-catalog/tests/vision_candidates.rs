@@ -577,3 +577,271 @@ fn selection_does_not_regroup_an_automatic_burst_or_change_its_identity() -> Res
     );
     Ok(())
 }
+
+#[test]
+fn semantic_page_revalidates_all_preferences_before_any_exposure() -> Result<()> {
+    use std::collections::HashMap;
+    let names = (0..18).map(|i| format!("p{i:02}.jpg")).collect::<Vec<_>>();
+    let (_root, mut c, assets) = library(&names)?;
+    for (i, item) in assets.iter().enumerate() {
+        analyze(
+            &mut c,
+            item,
+            Some(&frame(25 - (i % 6) as u8, &format!("cam-{}", i / 6))),
+        )?;
+    }
+    let q = Query {
+        limit: 2,
+        ..Default::default()
+    };
+    let p = Profile::default();
+    let page = c.vision_candidates(&q, &p)?;
+    assert_eq!(page.total, 3);
+    let anchors = page
+        .groups
+        .iter()
+        .map(|g| g.snapshot_id.clone())
+        .collect::<Vec<_>>();
+    let tail = |i: usize| revision(&page.groups[i].members[5].asset);
+    let prefs = HashMap::from([
+        (anchors[0].clone(), vec![tail(0)]),
+        (anchors[1].clone(), vec![tail(1)]),
+    ]);
+    let result = c.vision_page_with_preferences(&q, &p, &anchors, &prefs)?;
+    for (i, g) in result.iter().enumerate() {
+        assert_eq!(g.snapshot_id, anchors[i]);
+        assert_eq!(g.candidates[0], tail(i).asset_id);
+        let old = c.vision_swap(&q, &p, &anchors[i], &[tail(i)])?;
+        assert_eq!(serde_json::to_value(g)?, serde_json::to_value(old)?);
+    }
+    let before = c.stats()?.exposure_seq;
+    let other = Query {
+        offset: 1,
+        ..q.clone()
+    };
+    assert!(
+        c.vision_page_with_preferences(&other, &p, &anchors, &prefs)
+            .is_err()
+    );
+    assert_eq!(before, c.stats()?.exposure_seq);
+    let reversed = [anchors[1].clone(), anchors[0].clone()];
+    assert!(
+        c.vision_page_with_preferences(&q, &p, &reversed, &prefs)
+            .is_err()
+    );
+    assert!(
+        c.vision_page_with_preferences(&q, &p, &[], &HashMap::new())
+            .is_err()
+    );
+    let invalid = |key: String, rows: Vec<Revision>| {
+        c.vision_page_with_preferences(&q, &p, &anchors, &HashMap::from([(key, rows)]))
+            .is_err()
+    };
+    assert!(invalid("hidden".into(), vec![tail(0)]));
+    assert!(invalid(anchors[0].clone(), vec![]));
+    assert!(invalid(anchors[0].clone(), vec![tail(0); 5]));
+    assert!(invalid(anchors[1].clone(), vec![tail(0)]));
+    let mut stale = tail(1);
+    stale.decision_rev += 1;
+    assert!(invalid(anchors[1].clone(), vec![stale]));
+    let last = &page.groups[1].members[5].asset.members[0];
+    fs::write(c.file_path(&last.file_id)?, vec![0; last.bytes as usize])?;
+    assert!(
+        c.vision_page_with_preferences(&q, &p, &anchors, &prefs)
+            .is_err()
+    );
+    assert_eq!(before, c.stats()?.exposure_seq);
+    Ok(())
+}
+
+#[test]
+fn semantic_output_rejects_malformed_or_unnormalized_values() -> Result<()> {
+    use tidy_catalog::analysis::semantic::{DIMENSIONS, Embedding};
+    let key = "1".repeat(64);
+    assert_eq!(DIMENSIONS, 384);
+    let mut vector = [0f32; DIMENSIONS];
+    for value in [0., 1e-25, 2., f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        vector[0] = value;
+        assert!(Embedding::new(&key, &vector).is_err());
+    }
+    vector[0] = 1.;
+    assert!(Embedding::new(&key, &vector[0..383]).is_err());
+    assert!(Embedding::new(&key, &[1.; 385]).is_err());
+    assert!(Embedding::new("wrong", &vector).is_err());
+    assert!(Embedding::new(&"z".repeat(64), &vector).is_err());
+    let valid = Embedding::new(&key, &vector)?;
+    assert_eq!(valid.values(), &vector);
+    assert_eq!(valid.contract(), key);
+    Ok(())
+}
+
+#[test]
+fn semantic_cache_commit_requires_live_generation_and_exact_payload() -> Result<()> {
+    let (root, mut c, assets) = library(&["a.jpg".into(), "b.jpg".into()])?;
+    let file = &assets[0].members[0].file_id;
+    let sha = c.file_digest(file)?;
+    let key = &"a".repeat(64);
+    let payload = &"b".repeat(64);
+    let version = c.change_seq()?;
+    let generation = c.vision_clear_generation()?;
+    let (paused, fence) = c.analysis_generation()?;
+    assert!(!paused);
+    let accepted = |c: &Catalog| c.vision_cache_accepted(file, &sha, key, payload, generation);
+    assert!(!accepted(&c)?);
+    assert!(
+        c.accept_vision_cache(file, key, key, payload, fence, generation)
+            .is_err()
+    );
+    assert!(
+        c.accept_vision_cache(file, &sha, key, "", fence, generation)
+            .is_err()
+    );
+    c.accept_vision_cache(file, &sha, key, payload, fence, generation)?;
+    assert!(accepted(&c)?);
+    assert!(!c.vision_cache_accepted(file, &sha, key, key, generation)?);
+    assert!(!c.vision_cache_accepted(file, &sha, payload, payload, generation)?);
+    assert!(!c.vision_cache_accepted(file, &sha, key, payload, generation + 1)?);
+    // The legacy descriptor is not accidentally satisfied by a semantic reference.
+    analyze(&mut c, &assets[0], Some(&frame(22, "camera")))?;
+    assert!(
+        c.analysis_task(&revision(&assets[0]), &Profile::default())?
+            .is_none()
+    );
+    assert!(accepted(&c)?);
+    let namespace = Profile {
+        model_id: "\u{1f}semantic-ref-v1".into(),
+        preprocessing_rev: key.clone(),
+    };
+    assert!(c.analysis_task(&revision(&assets[0]), &namespace).is_err());
+    edit(&mut c, "pause", &[], None)?;
+    assert!(c.analysis_generation()?.0);
+    assert!(
+        c.accept_vision_cache(file, &sha, key, payload, fence, generation)
+            .is_err()
+    );
+    edit(&mut c, "resume", &[], None)?;
+    assert!(
+        c.accept_vision_cache(file, &sha, key, payload, fence, generation)
+            .is_err()
+    );
+    assert!(accepted(&c)?);
+    assert_eq!(generation, c.vision_clear_generation()?);
+    drop(c);
+    let mut c = Catalog::open(&root.path().join("index"), &root.path().join("media"))?;
+    assert!(accepted(&c)?);
+    let backup = tempdir()?;
+    let snap = c.snapshot("cut", backup.path())?;
+    let root2 = tempdir()?;
+    let media2 = tempdir()?;
+    let restored = Catalog::restore(
+        backup.path(),
+        &snap.digest,
+        root2.path(),
+        media2.path(),
+        false,
+    )?;
+    assert!(!accepted(&restored)?);
+    let stale = c.analysis_generation()?.1;
+    edit(&mut c, "clear", &[], None)?;
+    assert!(!accepted(&c)?);
+    let current = c.vision_clear_generation()?;
+    assert_eq!(current, generation + 1);
+    assert!(
+        c.accept_vision_cache(file, &sha, key, payload, stale, current)
+            .is_err()
+    );
+    assert!(
+        c.accept_vision_cache(
+            file,
+            &sha,
+            key,
+            payload,
+            c.analysis_generation()?.1,
+            generation
+        )
+        .is_err()
+    );
+    assert!(!c.vision_cache_accepted(file, &sha, key, payload, current)?);
+    assert_eq!(version, c.change_seq()?);
+    Ok(())
+}
+
+#[test]
+fn semantic_candidates_keep_priorities_and_fall_back_atomically() -> Result<()> {
+    use tidy_catalog::analysis::semantic::{Embedding, Features, Strategy, diversify};
+    let names = (0..11).map(|i| format!("p{i:02}.jpg")).collect::<Vec<_>>();
+    let (_root, mut c, assets) = library(&names)?;
+    let contract = "1".repeat(64);
+    let mut features = Features::new();
+    for (i, a) in assets.iter().enumerate() {
+        analyze(&mut c, a, Some(&frame(25 - i as u8, "camera")))?;
+        let mut v = [0.; 384];
+        v[if i == 4 {
+            1
+        } else if i == 10 {
+            2
+        } else {
+            0
+        }] = 1.;
+        features.insert(a.members[0].file_id.clone(), Embedding::new(&contract, &v)?);
+    }
+    let q = Query::default();
+    let p = Profile::default();
+    let mut group = c.vision_candidates(&q, &p)?.groups.remove(0);
+    let ids = |indices: &[usize]| {
+        indices
+            .iter()
+            .map(|&i| assets[i].asset_id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(group.candidates, ids(&[0, 1, 2, 3]));
+    let original = serde_json::to_value(&group)?;
+    let mut incomplete = features.clone();
+    let file = &assets[10].members[0].file_id;
+    let original_vector = incomplete.remove(file).unwrap();
+    assert!(!diversify(&mut group, &incomplete, Strategy::QualityPool));
+    assert_eq!(serde_json::to_value(&group)?, original);
+    incomplete.insert(
+        file.clone(),
+        Embedding::new(&"2".repeat(64), original_vector.values())?,
+    );
+    assert!(!diversify(&mut group, &incomplete, Strategy::ExploreLast));
+    assert_eq!(serde_json::to_value(&group)?, original);
+    assert!(diversify(&mut group, &features, Strategy::QualityPool));
+    assert_eq!(group.candidates, ids(&[0, 4, 1, 2]));
+    assert!(diversify(&mut group, &features, Strategy::ExploreLast));
+    assert_eq!(group.candidates, ids(&[0, 4, 1, 10]));
+    assert_eq!(
+        group
+            .members
+            .iter()
+            .filter(|m| m.selection.is_some())
+            .count(),
+        4
+    );
+    assert_eq!(
+        serde_json::to_value(&c.vision_candidates(&q, &p)?.groups[0])?,
+        original
+    );
+    edit(&mut c, "merge", &assets, None)?;
+    edit(&mut c, "pin", &assets, Some(&assets[8]))?;
+    let pinned = c.vision_candidates(&q, &p)?.groups.remove(0);
+    let mut swapped = c.vision_swap(&q, &p, &pinned.snapshot_id, &[revision(&assets[9])])?;
+    assert!(diversify(&mut swapped, &features, Strategy::QualityPool));
+    assert_eq!(swapped.candidates, ids(&[9, 8, 0, 4]));
+    assert_eq!(swapped.priority, 3);
+    let chosen = assets[5..9].iter().map(revision).collect::<Vec<_>>();
+    let mut forced = c.vision_swap(&q, &p, &pinned.snapshot_id, &chosen)?;
+    assert!(!diversify(&mut forced, &features, Strategy::ExploreLast));
+    assert_eq!(forced.candidates, ids(&[5, 6, 7, 8]));
+    let explicit = assets[..7].iter().map(revision).collect::<Vec<_>>();
+    let mut scoped = c.vision_selection(&q, &p, &explicit)?.remove(0);
+    assert!(scoped.pinned_id.is_none());
+    assert!(diversify(&mut scoped, &features, Strategy::ExploreLast));
+    assert_eq!(scoped.candidates, ids(&[0, 1, 2, 4]));
+    assert_eq!(scoped.members.len(), 7);
+    let mut small = c.vision_selection(&q, &p, &explicit[..4])?.remove(0);
+    assert!(!diversify(&mut small, &features, Strategy::QualityPool));
+    assert_eq!(small.candidates, ids(&[0, 1, 2, 3]));
+    Ok(())
+}

@@ -217,6 +217,15 @@ fn freeze(conn: &Connection, plan: &TrialPlan, graph: &Events) -> Result<Vec<Mem
 }
 
 fn read_trial(conn: &Connection, key: &str, graph: &Events) -> Result<Trial> {
+    read_membership(conn, key, graph, true)
+}
+
+fn read_membership(
+    conn: &Connection,
+    key: &str,
+    graph: &Events,
+    include_status: bool,
+) -> Result<Trial> {
     let (split,state,protocol,at,expected):(String,String,String,i64,String)=conn.query_row(
         "SELECT split,state,protocol,change_seq,membership_digest FROM ai_trials WHERE trial_id=?",
         [key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
@@ -227,16 +236,25 @@ fn read_trial(conn: &Connection, key: &str, graph: &Events) -> Result<Trial> {
         seq: seq(conn)?,
         groups: vec![],
     };
-    let mut stmt=conn.prepare(
+    // Planning inference must never read gold or pairwise preferences, even
+    // to check their statuses. These are fixed SQL fragments, not user input.
+    let (status, labels) = if include_status {
+        (
+            "coalesce(g.status,CASE WHEN c.group_id IS NULL THEN 'pending' WHEN c.winner IS NULL THEN 'skip' ELSE 'choose' END)",
+            "LEFT JOIN ai_gold g USING(trial_id,group_id) LEFT JOIN ai_choices c USING(trial_id,group_id)",
+        )
+    } else {
+        ("'pending'", "")
+    };
+    let mut stmt=conn.prepare(&format!(
         "SELECT m.group_id,m.event_id,m.asset_id,m.asset_rev,m.decision_rev,m.primary_file,m.motion_file,m.blocked,
-                coalesce(g.status,CASE WHEN c.group_id IS NULL THEN 'pending' WHEN c.winner IS NULL THEN 'skip' ELSE 'choose' END),
+                {status},
                 a.current_rev,a.state,d.decision_rev,d.decision
          FROM ai_trial_members m
-         LEFT JOIN ai_gold g USING(trial_id,group_id)
-         LEFT JOIN ai_choices c USING(trial_id,group_id)
+         {labels}
          JOIN available_assets a ON a.asset_id=m.asset_id
          LEFT JOIN decisions d ON d.asset_id=m.asset_id AND d.asset_rev=m.asset_rev
-         WHERE m.trial_id=? ORDER BY m.ordinal")?;
+         WHERE m.trial_id=? ORDER BY m.ordinal"))?;
     let mut rows = stmt.query([key])?;
     let mut members = vec![];
     let mut invalid = protocol != PROTOCOL;
@@ -309,7 +327,10 @@ fn mutate(conn: &Connection, trial: &Trial, input: &TrialChoice, graph: &Events)
         );
         conn.execute("DELETE FROM ai_choices WHERE trial_id=?", [key])?;
         conn.execute("DELETE FROM ai_gold WHERE trial_id=?", [key])?;
-        conn.execute("DELETE FROM ai_history WHERE report_id=?", [key])?;
+        conn.execute(
+            "DELETE FROM ai_history WHERE report_id IN (?,?)",
+            params![key, comparison_id(key)],
+        )?;
         conn.execute(
             "UPDATE ai_trials SET state='withdrawn',change_seq=? WHERE trial_id=?",
             params![version, key],
@@ -540,35 +561,222 @@ impl Catalog {
             .flat_map(|g| g.members.iter().map(|r| r.asset_id.clone()))
             .collect();
         let predictions = shortlist::trial_predictions(&tx, &ids, profile)?;
-        let mut refs = Vec::new();
-        for group in trial.groups {
-            let (first, a, r): (Option<String>, String, String) = tx.query_row(
-                "SELECT winner,acceptable,required FROM ai_gold WHERE trial_id=? AND group_id=?",
-                params![key, group.group_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?;
-            refs.push(ReferenceGroup {
-                event_id: group.event_id,
-                group_id: group.group_id,
-                members: group.members.into_iter().map(|r| r.asset_id).collect(),
-                first,
-                acceptable: serde_json::from_str(&a)?,
-                required: serde_json::from_str(&r)?,
-                skip: group.status == "skip",
-            });
-        }
-        let report = evaluation::evaluate(&refs, &predictions)?;
-        tx.execute(
-            "INSERT INTO ai_history VALUES(?,?,?)",
-            params![key, PROTOCOL, serde_json::to_string(&report)?],
-        )?;
-        // Keep the seal's original change_seq for the exposure cutoff.
-        tx.execute(
-            "UPDATE ai_trials SET state='consumed' WHERE trial_id=?",
-            [key],
-        )?;
+        let report = evaluation::evaluate(&references(&tx, &trial)?, &predictions)?;
+        freeze_baseline(&tx, key, &report)?;
         bump(&tx)?;
         tx.commit()?;
         Ok(report)
+    }
+}
+
+fn references(conn: &Connection, trial: &Trial) -> Result<Vec<ReferenceGroup>> {
+    let mut refs = Vec::new();
+    for group in &trial.groups {
+        let (first, a, r, skip): (Option<String>, String, String, bool) = conn.query_row(
+            "SELECT winner,acceptable,required,status='skip' FROM ai_gold WHERE trial_id=? AND group_id=?",
+            params![trial.trial_id, group.group_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?,row.get(3)?)),
+        )?;
+        refs.push(ReferenceGroup {
+            event_id: group.event_id.clone(),
+            group_id: group.group_id.clone(),
+            members: group.members.iter().map(|r| r.asset_id.clone()).collect(),
+            first,
+            acceptable: serde_json::from_str(&a)?,
+            required: serde_json::from_str(&r)?,
+            skip,
+        });
+    }
+    Ok(refs)
+}
+
+fn freeze_baseline(tx: &Connection, key: &str, report: &Metrics) -> Result<()> {
+    tx.execute(
+        "INSERT INTO ai_history VALUES(?,?,?)",
+        params![key, PROTOCOL, serde_json::to_string(&report)?],
+    )?;
+    // Keep the seal's original change_seq for the exposure cutoff.
+    tx.execute(
+        "UPDATE ai_trials SET state='consumed' WHERE trial_id=?",
+        [key],
+    )?;
+    Ok(())
+}
+
+const COMPARISON_PROTOCOL: &str = "vision-v2/rules-1/events-1/cls384-70-30";
+
+fn comparison_id(key: &str) -> String {
+    format!("vision-v2:{key}")
+}
+
+/// Verify the split and current event links even when returning a cached
+/// report. Test labels and invalidated events never reach the evaluator.
+fn checked_comparison(
+    conn: &Connection,
+    key: &str,
+) -> Result<(Trial, Option<semantic::Comparison>)> {
+    let t = read_membership(conn, key, &Events::collect(conn, &[])?, false)?;
+    ensure!(
+        t.split == "dev" && matches!(t.state.as_str(), "sealed" | "consumed"),
+        "仅已封存的开发集可对照候选"
+    );
+    let summary: Option<String> = conn
+        .query_row(
+            "SELECT summary FROM ai_history WHERE report_id=? AND protocol=?",
+            params![comparison_id(key), COMPARISON_PROTOCOL],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok((
+        t,
+        summary
+            .map(|data| serde_json::from_str(&data))
+            .transpose()?,
+    ))
+}
+
+fn comparison_views(
+    conn: &Connection,
+    t: &Trial,
+    weights: Option<[f64; 3]>,
+) -> Result<Vec<shortlist::CandidateGroup>> {
+    let ids = t
+        .groups
+        .iter()
+        .flat_map(|g| g.members.iter().map(|m| m.asset_id.clone()))
+        .collect();
+    let groups = shortlist::trial_views(conn, &ids, &Profile::default(), weights)?;
+    ensure!(
+        !groups
+            .iter()
+            .flat_map(|g| &g.members)
+            .any(|m| m.asset.decision == "reject"),
+        "开发集成员已被剔除，请核对后再试"
+    );
+    Ok(groups)
+}
+
+impl Catalog {
+    /// Use the algorithm's boundaries, never the original gold partitions.
+    /// Do not disclose or fetch reference answers when scheduling the worker.
+    pub fn comparison_inputs(&self, key: &str) -> Result<Vec<Vec<Asset>>> {
+        self.check_roots()?;
+        let tx = self.conn.unchecked_transaction()?;
+        let (t, saved) = checked_comparison(&tx, key)?;
+        ensure!(
+            t.state == "consumed" && saved.is_none(),
+            "请先封存 CPU 报告，已有对照请直接读取"
+        );
+        ensure!(!settings(&tx)?.0, "分析已暂停");
+        let (_, weights) = ranking::model(&tx, &Profile::default())?;
+        let groups = comparison_views(&tx, &t, weights)?;
+        Ok(groups
+            .into_iter()
+            .filter(semantic::compressed)
+            .map(|g| {
+                g.members
+                    .into_iter()
+                    .filter(|m| m.excluded.is_none() && m.score.is_some())
+                    .map(|m| m.asset)
+                    .collect()
+            })
+            .collect())
+    }
+
+    /// Check before scheduling inference. A previous result is immutable, even
+    /// if the package has since been removed or the user cleared local caches.
+    pub fn saved_comparison(&self, key: &str) -> Result<Option<semantic::Comparison>> {
+        self.check_roots()?;
+        let tx = self.conn.unchecked_transaction()?;
+        Ok(checked_comparison(&tx, key)?.1)
+    }
+
+    /// Freeze once on the first successful semantic evaluation. P8's baseline
+    /// remains readable independently. No manual groups, pins or swaps are
+    /// used by any arm. The host validates the original and cache generation
+    /// and serializes the final commit with cancellation and provider changes.
+    pub fn trial_comparison(
+        &mut self,
+        key: &str,
+        features: &semantic::Features,
+    ) -> Result<semantic::Comparison> {
+        use semantic::{Comparison, Strategy, compressed, diversify, still_id};
+        self.check_roots()?;
+        let tx = self.conn.transaction()?;
+        let (t, saved) = checked_comparison(&tx, key)?;
+        if let Some(saved) = saved {
+            return Ok(saved);
+        }
+        ensure!(!settings(&tx)?.0, "分析已暂停");
+        let profile = Profile::default();
+        let (state, weights) = ranking::model(&tx, &profile)?;
+        let original = comparison_views(&tx, &t, None)?;
+        let current = if weights.is_some() {
+            comparison_views(&tx, &t, weights)?
+        } else {
+            original.clone()
+        };
+        let mut quality = current.clone();
+        let mut explore = current.clone();
+        let mut contracts = std::collections::BTreeSet::new();
+        let mut semantic_groups = 0;
+        let mut fallback_groups = 0;
+        for (a, b) in quality.iter_mut().zip(&mut explore) {
+            if !compressed(a) {
+                continue;
+            }
+            if diversify(a, features, Strategy::QualityPool) {
+                ensure!(
+                    diversify(b, features, Strategy::ExploreLast),
+                    "语义对照组不一致"
+                );
+                semantic_groups += 1;
+                if let Some(item) = a
+                    .members
+                    .iter()
+                    .find(|m| m.excluded.is_none() && m.score.is_some())
+                    .and_then(still_id)
+                    .and_then(|id| features.get(id))
+                {
+                    contracts.insert(item.contract().to_owned());
+                }
+            } else {
+                fallback_groups += 1;
+            }
+        }
+        ensure!(
+            semantic_groups > 0,
+            "没有语义特征完整且已评分成员超过四张的算法组，尚未冻结对照"
+        );
+        let refs = references(&tx, &t)?;
+        let metrics = |views: &[shortlist::CandidateGroup]| {
+            evaluation::evaluate(&refs, &shortlist::predictions(views))
+        };
+        let result = Comparison {
+            protocol: COMPARISON_PROTOCOL.into(),
+            model_key: state.candidate_id.filter(|_| state.active),
+            current_active: state.active,
+            contracts: contracts.into_iter().collect(),
+            semantic_groups,
+            fallback_groups,
+            baseline: metrics(&original)?,
+            current: metrics(&current)?,
+            quality_pool: metrics(&quality)?,
+            explore_last: metrics(&explore)?,
+        };
+        if t.state == "sealed" {
+            freeze_baseline(&tx, key, &result.baseline)?;
+        }
+        tx.execute(
+            "INSERT INTO ai_history VALUES(?,?,?)",
+            params![
+                comparison_id(key),
+                COMPARISON_PROTOCOL,
+                serde_json::to_string(&result)?
+            ],
+        )?;
+        bump(&tx)?;
+        tx.commit()?;
+        Ok(result)
     }
 }
