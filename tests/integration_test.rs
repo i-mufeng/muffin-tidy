@@ -31,18 +31,8 @@ fn minimal_jpeg() -> Vec<u8> {
     ]
 }
 
-fn mtidy_bin() -> std::path::PathBuf {
-    // Prefer the debug build produced by `cargo test`
-    let mut p = std::env::current_exe().unwrap();
-    // current_exe is something like target/debug/deps/integration_test-xxxx
-    // Walk up to target/debug/
-    p.pop(); // deps/
-    p.pop(); // debug/
-    p.push("mtidy");
-    if cfg!(windows) {
-        p.set_extension("exe");
-    }
-    p
+fn mtidy_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_mtidy")
 }
 
 fn count_files(dir: &Path) -> usize {
