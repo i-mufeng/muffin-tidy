@@ -10,6 +10,28 @@ permissions:
   contents: read
 
 jobs:
+  msrv:
+    name: Rust 1.85 and dependency boundaries
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.85.1"
+      - name: Check workspace and default graph
+        run: |
+          rustc -V | grep '^rustc 1\.85\.'
+          cargo check --locked --workspace --all-targets
+          cargo tree --locked -p tidy-core --target all -e normal --prefix none > core.txt
+          cargo tree --locked -p muffin-tidy --target all -e normal --prefix none > cli.txt
+          if grep -Ei '^(clap|tauri|rusqlite|libsqlite3-sys|tokio|reqwest|hyper|tidy-fixtures) ' core.txt ||
+             grep -Ei '^(tauri|wry|rusqlite|libsqlite3-sys|tidy-catalog|tidy-fixtures|ort) ' cli.txt; then
+            echo "Unexpected dependency in the default graph" >&2
+            exit 1
+          fi
+
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
@@ -115,7 +137,7 @@ jobs:
           @{ fixtureTree=$tree; implementation=$env:GITHUB_SHA; os=$env:RUNNER_OS
              timezone=[TimeZoneInfo]::Local.Id; compiler=(rustc -Vv) } |
             ConvertTo-Json | Set-Content -LiteralPath "$env:MTIDY_FIXTURE_REPORT/environment.json"
-          cargo test --locked --all-targets
+          cargo test --locked -p muffin-tidy -p tidy-core -p tidy-fixtures --all-targets
           if ($LASTEXITCODE) { throw "Host regressions failed" }
           foreach ($case in 'G01','G02','G03','G04','G05','G07','G08') {
             if (!(Test-Path "$env:MTIDY_FIXTURE_REPORT/$case-cli-0.1.7.json")) { throw "Missing CLI contract $case" }
@@ -131,7 +153,7 @@ jobs:
           retention-days: 7
 
       - name: Build
-        run: cargo build --locked --release --target ${{ matrix.target }}
+        run: cargo build --locked --release -p muffin-tidy --bin mtidy --target ${{ matrix.target }}
 
       - name: Determine binary name
         id: bin
@@ -171,7 +193,7 @@ jobs:
 
   release:
     name: Create Release
-    needs: build
+    needs: [msrv, build]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     permissions:
       contents: write

@@ -1,3 +1,7 @@
+[workspace]
+members = ["crates/tidy-core", "tests/fixtures/library-v1"]
+resolver = "3"
+
 [package]
 name = "muffin-tidy"
 version = "0.1.7"
@@ -9,6 +13,7 @@ name = "mtidy"
 path = "src/main.rs"
 
 [dependencies]
+tidy-core = { path = "crates/tidy-core" }
 clap = { version = "4.6.1", features = ["derive", "env"] }
 anyhow = "1.0.102"
 nom-exif = "2.7.0"
