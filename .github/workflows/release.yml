@@ -105,7 +105,30 @@ jobs:
       # Cross builds are gated by the native tests for their runner family.
       - name: Run host regression tests
         if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'x86_64-pc-windows-msvc' || matrix.target == 'aarch64-apple-darwin'
-        run: cargo test --locked --all-targets
+        shell: pwsh
+        env:
+          MTIDY_FIXTURE_REPORT: ${{ runner.temp }}/library-v1
+        run: |
+          $tree = git rev-parse HEAD:tests/fixtures/library-v1
+          if ($LASTEXITCODE -or !$tree) { throw "No versioned fixtures" }
+          New-Item -ItemType Directory -Force -Path $env:MTIDY_FIXTURE_REPORT | Out-Null
+          @{ fixtureTree=$tree; implementation=$env:GITHUB_SHA; os=$env:RUNNER_OS
+             timezone=[TimeZoneInfo]::Local.Id; compiler=(rustc -Vv) } |
+            ConvertTo-Json | Set-Content -LiteralPath "$env:MTIDY_FIXTURE_REPORT/environment.json"
+          cargo test --locked --all-targets
+          if ($LASTEXITCODE) { throw "Host regressions failed" }
+          foreach ($case in 'G01','G02','G03','G04','G05','G07','G08') {
+            if (!(Test-Path "$env:MTIDY_FIXTURE_REPORT/$case-cli-0.1.7.json")) { throw "Missing CLI contract $case" }
+          }
+
+      - name: Retain host compatibility reports
+        if: always() && (matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'x86_64-pc-windows-msvc' || matrix.target == 'aarch64-apple-darwin')
+        uses: actions/upload-artifact@v4
+        with:
+          name: library-v1-${{ matrix.target }}
+          path: ${{ runner.temp }}/library-v1/
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Build
         run: cargo build --locked --release --target ${{ matrix.target }}
