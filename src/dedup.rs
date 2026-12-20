@@ -3,37 +3,17 @@ use crate::media::MediaFile;
 use anyhow::Result;
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
-use sha2::{Digest, Sha256};
-use std::io::Read;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use tidy_core::staging::hash_path as compute_hash;
 use tracing::warn;
 
-pub fn compute_hash(path: &Path) -> Result<String> {
-    let mut file = std::fs::File::open(path)?;
-    hash_reader(&mut file)
-}
-
-pub fn hash_source(source: &MediaFile) -> Result<String> {
+pub fn hash_source(source: &MediaFile) -> Result<[u8; 32]> {
     source.check_version()?;
     let hash = compute_hash(&source.source_path)?;
     source.check_version()?;
     Ok(hash)
-}
-
-pub fn hash_reader(file: &mut impl Read) -> Result<String> {
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Compute hashes for all files in parallel using rayon.
@@ -80,7 +60,7 @@ pub fn compute_hashes_parallel(
 
     let completed = Arc::new(AtomicUsize::new(0));
 
-    let hashes: Vec<Option<String>> = pool.install(|| {
+    let hashes: Vec<Option<[u8; 32]>> = pool.install(|| {
         files
             .par_iter()
             .map(|f| {

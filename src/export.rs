@@ -2,13 +2,16 @@ use crate::media::{MediaFile, MediaType, format::detect_media_type};
 use crate::{dedup, logger, paths};
 use anyhow::{Context, Result, ensure};
 use indicatif::{ProgressBar, ProgressStyle};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{self, Seek};
+use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tempfile::NamedTempFile;
+use tidy_core::{
+    CopyOutcome, Policy,
+    copy::{execute_copy, unchanged_copy},
+    plan::{Member, Naming, Options, Planner},
+};
 use tracing::{error, info};
 
 #[derive(Default)]
@@ -31,434 +34,114 @@ impl ExportStats {
     }
 }
 
-struct Placement {
-    path: PathBuf,
-    exists: bool,
-}
-
-type Slots = BTreeMap<u32, Vec<PathBuf>>;
-
-// Keep generated names in the same index as on-disk names. This allows dry runs
-// to reserve names and lets a later import fill in missing Live Photo members.
-#[derive(Default)]
-struct Planner {
-    scanned: HashSet<PathBuf>,
-    slots: HashMap<PathBuf, Slots>,
-    hashes: HashMap<PathBuf, String>,
-}
-
-impl Planner {
-    fn index(&mut self, dir: &Path) -> Result<()> {
-        if self.scanned.contains(dir) {
-            return Ok(());
-        }
-        if dir.try_exists()? {
-            let mut found = HashMap::<PathBuf, Slots>::new();
-            for entry in fs::read_dir(dir)? {
-                let p = entry?.path();
-                let Some((key, seq)) = p
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .and_then(|s| s.rsplit_once('-'))
-                else {
-                    continue;
-                };
-                let Ok(seq) = seq.parse::<u32>() else {
-                    continue;
-                };
-                found
-                    .entry(dir.join(key.to_ascii_lowercase()))
-                    .or_default()
-                    .entry(seq)
-                    .or_default()
-                    .push(p);
-            }
-            self.slots.extend(found);
-        }
-        self.scanned.insert(dir.to_owned());
-        Ok(())
-    }
-
-    fn plan(
-        &mut self,
-        group: &[&MediaFile],
-        target: &Path,
-        compare: bool,
-    ) -> Result<Vec<Placement>> {
-        let main = group[0];
-        let dir = target
-            .join(main.capture_time.format("%Y").to_string())
-            .join(main.capture_time.format("%m").to_string());
-        paths::check_dir(&dir)?;
-        self.index(&dir)?;
-        let prefix = format!(
-            "{}-{}",
-            main.media_type.prefix(),
-            main.capture_time.format("%Y%m%d%H%M%S")
-        );
-        let slots = self
-            .slots
-            .entry(dir.join(prefix.to_ascii_lowercase()))
-            .or_default();
-        let paths = |seq: u32| {
-            group
-                .iter()
-                .map(|f| {
-                    let ext = f
-                        .source_path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or_default()
-                        .to_ascii_lowercase();
-                    Placement {
-                        path: dir.join(format!("{prefix}-{seq:02}.{ext}")),
-                        exists: false,
-                    }
-                })
-                .collect::<Vec<_>>()
-        };
-        let mut partial = None;
-        if compare {
-            'slot: for (&seq, existing) in slots.iter() {
-                let mut plan = paths(seq);
-                for p in existing {
-                    // Sidecars reserve an otherwise empty sequence but do not invalidate
-                    // matching media or prevent repair of its missing companion.
-                    if detect_media_type(p).is_none() {
-                        continue;
-                    }
-                    let Some(i) = plan.iter().position(|it| {
-                        it.path == *p
-                            || (cfg!(windows)
-                                && it
-                                    .path
-                                    .file_name()
-                                    .zip(p.file_name())
-                                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)))
-                    }) else {
-                        continue 'slot;
-                    };
-                    if !self.hashes.contains_key(p) {
-                        let meta = fs::symlink_metadata(p)?;
-                        if !meta.is_file() || meta.len() != group[i].file_size {
-                            continue 'slot;
-                        }
-                        self.hashes.insert(p.clone(), dedup::compute_hash(p)?);
-                    }
-                    if self.hashes.get(p) != group[i].file_hash.as_ref() {
-                        continue 'slot;
-                    }
-                    plan[i].path.clone_from(p);
-                    plan[i].exists = true;
-                }
-                if plan.iter().all(|it| it.exists) {
-                    return Ok(plan);
-                }
-                if plan.iter().any(|it| it.exists) {
-                    partial.get_or_insert(plan);
-                }
-            }
-        }
-        if let Some(plan) = partial {
-            return Ok(plan);
-        }
-        let seq = (1..=9999)
-            .find(|n| !slots.contains_key(n))
-            .context("同一时间戳序号已用尽")?;
-        Ok(paths(seq))
-    }
-
-    fn record(&mut self, path: &Path, hash: &str) {
-        let (key, seq) = path
-            .file_stem()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .rsplit_once('-')
-            .unwrap();
-        self.slots
-            .entry(path.with_file_name(key.to_ascii_lowercase()))
-            .or_default()
-            .entry(seq.parse().unwrap())
-            .or_default()
-            .push(path.to_owned());
-        self.hashes.insert(path.to_owned(), hash.to_owned());
-    }
-}
-
-// 暂存文件只由创建它的进程管理。支持删除挂起标记的 Windows 文件系统
-// 可在进程被强制结束后回收未提交的副本，不用扫描或删除目标里的其他临时文件。
-struct StagedFile {
-    file: NamedTempFile,
-    #[cfg(windows)]
-    delete_pending: bool,
-}
-
-#[cfg(windows)]
-fn set_delete_pending(file: &fs::File, delete: bool) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
-    };
-    let info = FILE_DISPOSITION_INFO { DeleteFile: delete };
-    // SAFETY: the file owns the live handle and the buffer spans exactly one FILE_DISPOSITION_INFO.
-    let ok = unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileDispositionInfo,
-            (&info as *const FILE_DISPOSITION_INFO).cast(),
-            std::mem::size_of_val(&info) as u32,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-impl StagedFile {
-    fn new(dir: &Path) -> std::io::Result<Self> {
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(".mtidy-").suffix(".partial").rand_bytes(12);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::{
-                DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-            };
-            let file = builder
-                .make_in(dir, |path| {
-                    fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .create_new(true)
-                        .access_mode(DELETE | FILE_GENERIC_READ | FILE_GENERIC_WRITE)
-                        .open(path)
-                })
-                .or_else(|e| {
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
-                    ) {
-                        builder.tempfile_in(dir)
-                    } else {
-                        Err(e)
-                    }
-                })?;
-            let delete_pending = set_delete_pending(file.as_file(), true).is_ok();
-            Ok(Self {
-                file,
-                delete_pending,
-            })
-        }
-        #[cfg(not(windows))]
-        {
-            Ok(Self {
-                file: builder.tempfile_in(dir)?,
-            })
-        }
-    }
-
-    fn persist_noclobber(self, dst: &Path) -> std::io::Result<fs::File> {
-        #[cfg(windows)]
-        if self.delete_pending {
-            set_delete_pending(self.file.as_file(), false)?;
-        }
-        self.file.persist_noclobber(dst).map_err(|e| e.error)
-    }
-}
-
-fn stage(file: &MediaFile, dir: &Path) -> Result<StagedFile> {
-    let src = &file.source_path;
-    ensure!(
-        fs::symlink_metadata(src)?.is_file(),
-        "源文件已失效 {}",
-        src.display()
-    );
-    let mut input = File::open(src)?;
-    let meta = input.metadata()?;
-    ensure!(
-        meta.len() == file.file_size,
-        "源文件大小已变化 {}",
-        src.display()
-    );
-    let mut staged = StagedFile::new(dir)?;
-    let tmp = &mut staged.file;
-    let copied = io::copy(&mut input, tmp.as_file_mut())?;
-    ensure!(copied == file.file_size, "复制长度不匹配 {}", src.display());
-    tmp.as_file().sync_all()?;
-    tmp.as_file_mut().rewind()?;
-    let digest = dedup::hash_reader(tmp.as_file_mut())?;
-    ensure!(
-        Some(&digest) == file.file_hash.as_ref(),
-        "目标校验失败或源已改变 {}",
-        src.display()
-    );
-    filetime::set_file_handle_times(
-        tmp.as_file(),
-        Some(filetime::FileTime::from_last_access_time(&meta)),
-        Some(filetime::FileTime::from_last_modification_time(&meta)),
-    )?;
-    Ok(staged)
-}
-
-fn require_vacant(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).with_context(|| format!("无法确认目标状态 {}", path.display())),
-        Ok(_) => anyhow::bail!("目标已被占用 {}", path.display()),
-    }
-}
-
-// Recheck all destinations *after* staging. A busy peer must not leave us
-// publishing the image alongside a MOV that belongs to somebody else.
-fn check_destinations(plan: &[Placement], live: bool) -> Result<()> {
-    for dst in plan.iter().filter(|p| !p.exists) {
-        require_vacant(&dst.path)?;
-    }
-    if !live {
-        return Ok(());
-    }
-    const EXTS: &[&str] = &["jpg", "jpeg", "jpe", "heif", "heic", "mov", "mp4"];
-    let first = &plan[0].path;
-    #[cfg(windows)]
-    for ext in EXTS {
-        // Normal Windows volumes resolve an existing file regardless of case.
-        if !plan.iter().any(|dst| {
-            dst.path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case(ext))
-        }) {
-            require_vacant(&first.with_extension(ext))?;
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        // Match mixed-case companion names even on case-sensitive filesystems.
-        let stem = first.file_stem().context("实况文件缺少主名")?;
-        for entry in fs::read_dir(first.parent().context("缺少输出目录")?)? {
-            let path = entry?.path();
-            if path
-                .file_stem()
-                .is_some_and(|s| s.eq_ignore_ascii_case(stem))
-                && path
-                    .extension()
-                    .is_some_and(|e| EXTS.iter().any(|ext| e.eq_ignore_ascii_case(ext)))
-                && !plan.iter().any(|dst| dst.path == path)
-            {
-                anyhow::bail!("实况目标已被占用 {}", path.display());
-            }
-        }
-    }
-    Ok(())
-}
-
 struct Exporter<'a> {
     target: &'a Path,
     dry_run: bool,
     dedup: bool,
     compare: bool,
-    seen: HashMap<Vec<&'a str>, Vec<PathBuf>>,
+    seen: HashMap<Vec<[u8; 32]>, Vec<PathBuf>>,
     planner: Planner,
     stats: ExportStats,
 }
 
-impl<'a> Exporter<'a> {
-    fn verify_skip(&self, member: &MediaFile, dst: &Path, expected: &str) -> Result<()> {
-        // A dry-run destination can exist only in the in-memory plan.
-        if !self.dry_run {
-            ensure!(
-                fs::symlink_metadata(dst)?.is_file() && dedup::compute_hash(dst)? == expected,
-                "已有目标内容已变化 {}",
-                dst.display()
-            );
-        }
-        ensure!(
-            dedup::hash_source(member)? == expected,
-            "跳过前源文件已变化 {}",
-            member.source_path.display()
-        );
-        Ok(())
+impl Exporter<'_> {
+    fn export(&mut self, group: &[&MediaFile], done: &mut u64) -> Result<()> {
+        self.export_checked(group, done, || Ok(()))
     }
 
-    fn export(&mut self, group: &[&'a MediaFile], done: &mut u64) -> Result<()> {
-        let key = group
+    fn export_checked(
+        &mut self,
+        group: &[&MediaFile],
+        done: &mut u64,
+        mut checkpoint: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let members = group
             .iter()
-            .map(|file| {
-                file.check_version()?;
-                file.file_hash.as_deref().context("源文件未通过哈希校验")
+            .map(|f| {
+                f.check_version()?;
+                Ok(Member {
+                    src: &f.source_path,
+                    hash: f.file_hash.context("源文件未通过哈希校验")?,
+                    bytes: f.file_size,
+                })
             })
             .collect::<Result<Vec<_>>>()?;
+        let key: Vec<_> = members.iter().map(|m| m.hash).collect();
+        let verify_source = |i: usize| -> Result<()> {
+            ensure!(
+                dedup::hash_source(group[i])? == key[i],
+                "跳过前源文件已变化 {}",
+                members[i].src.display()
+            );
+            Ok(())
+        };
         if let Some(previous) = self.seen.get(&key) {
-            for ((member, expected), dst) in group.iter().zip(&key).zip(previous) {
-                self.verify_skip(member, dst, expected)?;
+            for (i, dst) in previous.iter().enumerate() {
+                if !self.dry_run {
+                    paths::check_dir(dst.parent().context("缺少目标目录")?)?;
+                    unchanged_copy(dst, &key[i])?;
+                }
+                verify_source(i)?;
             }
             info!(src=%group[0].source_path.display(),files=group.len(),"跳过批内重复");
             self.stats.skipped_dedup += group.len() as u64;
             return Ok(());
         }
-        let plan = self.planner.plan(group, self.target, self.compare)?;
-        let dir = plan[0].path.parent().context("缺少输出目录")?;
-        let mut staged = Vec::new();
-        if !self.dry_run && plan.iter().any(|it| !it.exists) {
-            fs::create_dir_all(dir)?;
-            paths::check_dir(dir)?;
-            for (member, dst) in group.iter().zip(&plan) {
-                if !dst.exists {
-                    staged.push(stage(member, dir)?);
-                }
-            }
-        }
 
-        // Recheck the entire group after staging and before any skip or commit.
-        for ((member, dst), expected) in group.iter().zip(&plan).zip(&key) {
-            if dst.exists {
-                self.verify_skip(member, &dst.path, expected)?;
-            } else {
-                member.check_version()?;
-            }
+        let main = group[0];
+        let dir = self
+            .target
+            .join(main.capture_time.format("%Y").to_string())
+            .join(main.capture_time.format("%m").to_string());
+        paths::check_dir(&dir)?;
+        let plan = self.planner.plan_copy(
+            &dir,
+            &members,
+            Options {
+                policy: Policy::Cli017,
+                naming: Naming::Archive(&main.media_type, &main.capture_time),
+                compare: self.compare,
+            },
+        )?;
+        if !self.dry_run && plan.iter().any(|p| !p.existing) {
+            fs::create_dir_all(&dir)?;
+            paths::check_dir(&dir)?;
         }
-        self.publish(group, plan, staged, key, done)
-    }
-
-    fn publish(
-        &mut self,
-        group: &[&'a MediaFile],
-        plan: Vec<Placement>,
-        staged: Vec<StagedFile>,
-        key: Vec<&'a str>,
-        done: &mut u64,
-    ) -> Result<()> {
-        let dir = plan[0].path.parent().context("缺少输出目录")?;
-        if !self.dry_run && !staged.is_empty() {
-            paths::check_dir(dir)?;
-            check_destinations(&plan, group[0].media_type == MediaType::Lpo)?;
-        }
-        let mut staged = staged.into_iter();
-        for ((member, dst), digest) in group.iter().zip(&plan).zip(&key) {
-            if dst.exists {
-                self.stats.skipped_conflict += 1;
-                info!(dst=%dst.path.display(),"目标已存在相同文件");
-            } else {
-                if !self.dry_run {
-                    paths::check_dir(dir)?;
-                    let file = staged.next().context("缺少暂存文件")?;
-                    file.persist_noclobber(&dst.path)
-                        .with_context(|| format!("无法无覆盖写入 {}", dst.path.display()))?;
+        let result = execute_copy(
+            &members,
+            &plan,
+            main.media_type == MediaType::Lpo,
+            self.dry_run,
+            || {
+                checkpoint()?;
+                paths::check_dir(&dir)?;
+                group.iter().try_for_each(|m| m.check_version())
+            },
+            |i, outcome| {
+                let member = group[i];
+                let dst = &plan[i].dst;
+                if outcome == CopyOutcome::Existing {
+                    self.stats.skipped_conflict += 1;
+                    info!(dst=%dst.display(),"目标已存在相同文件");
+                } else {
+                    info!(src=%member.source_path.display(),dst=%dst.display(),time_source=?member.time_source,"{}",if self.dry_run {"预演导出"} else {"导出文件"});
+                    match member.media_type {
+                        MediaType::Img => self.stats.exported_img += 1,
+                        MediaType::Vdo => self.stats.exported_vdo += 1,
+                        MediaType::Lpo => self.stats.exported_lpo += 1,
+                    }
                 }
-                self.planner.record(&dst.path, digest);
-                info!(src=%member.source_path.display(),dst=%dst.path.display(),time_source=?member.time_source,"{}",if self.dry_run {"预演导出"} else {"导出文件"});
-                match member.media_type {
-                    MediaType::Img => self.stats.exported_img += 1,
-                    MediaType::Vdo => self.stats.exported_vdo += 1,
-                    MediaType::Lpo => self.stats.exported_lpo += 1,
-                }
-            }
-            *done += 1;
+                *done += 1;
+            },
+        );
+        if result.is_err() && !self.dry_run {
+            self.planner.invalidate(&dir);
         }
+        result?;
+        self.planner.record(&members, &plan)?;
         if self.dedup {
             self.seen
-                .insert(key, plan.into_iter().map(|it| it.path).collect());
+                .insert(key, plan.into_iter().map(|p| p.dst).collect());
         }
         Ok(())
     }
@@ -538,6 +221,9 @@ mod tests {
         config::{FiltersConfig, LivePhotoConfig},
         scanner,
     };
+    #[cfg(windows)]
+    use std::fs::File;
+    use tidy_core::staging::StagedFile;
 
     #[test]
     fn only_the_owned_stage_is_cleaned_and_a_committed_file_survives() {
@@ -546,9 +232,9 @@ mod tests {
         let foreign = temp.path().join(".mtidy-someone-else.partial");
         fs::write(&foreign, b"foreign").unwrap();
         let mut staged = StagedFile::new(temp.path()).unwrap();
-        let name = staged.file.path().file_name().unwrap().to_string_lossy();
+        let name = staged.path().file_name().unwrap().to_string_lossy();
         assert!(name.starts_with(".mtidy-") && name.ends_with(".partial"));
-        staged.file.write_all(b"saved").unwrap();
+        staged.as_file_mut().write_all(b"saved").unwrap();
         let published = temp.path().join("published.jpg");
         drop(staged.persist_noclobber(&published).unwrap());
         let loser = StagedFile::new(temp.path()).unwrap();
@@ -568,12 +254,13 @@ mod tests {
             let dir = Path::new(&dir);
             let mut first = StagedFile::new(dir).unwrap();
             let mut second = StagedFile::new(dir).unwrap();
-            first.file.write_all(b"image").unwrap();
-            second.file.write_all(&[5; 65536]).unwrap();
-            first.file.as_file().sync_all().unwrap();
-            second.file.as_file().sync_all().unwrap();
+            first.as_file_mut().write_all(b"image").unwrap();
+            second.as_file_mut().write_all(&[5; 65536]).unwrap();
+            first.as_file_mut().sync_all().unwrap();
+            second.as_file_mut().sync_all().unwrap();
             // Signal the parent only after both stages exist and are still held open.
-            let fallback_count = u8::from(!first.delete_pending) + u8::from(!second.delete_pending);
+            let fallback_count =
+                u8::from(!first.is_delete_pending()) + u8::from(!second.is_delete_pending());
             File::create_new(dir.join(format!("ready-{fallback_count}"))).unwrap();
             std::thread::sleep(Duration::from_secs(30));
             panic!("parent did not terminate the child");
@@ -662,24 +349,24 @@ mod tests {
                 planner: Planner::default(),
                 stats: ExportStats::default(),
             };
-            let plan = exporter.planner.plan(&group, &dst, true).unwrap();
-            let dir = plan[0].path.parent().unwrap().to_owned();
-            fs::create_dir_all(&dir).unwrap();
-            let staged = group
-                .iter()
-                .map(|file| stage(file, &dir).unwrap())
-                .collect();
-            let key = group
-                .iter()
-                .map(|file| file.file_hash.as_deref().unwrap())
-                .collect();
-            // Simulate another program winning the race after both copies are verified.
-            let occupied = plan[0].path.with_extension(ext);
-            fs::write(&occupied, b"third-party").unwrap();
+            let time = &group[0].capture_time;
+            let dir = dst
+                .join(time.format("%Y").to_string())
+                .join(time.format("%m").to_string());
+            let occupied = dir.join(format!("Lpo-{}-01.{ext}", time.format("%Y%m%d%H%M%S")));
             let mut done = 0;
+            let mut checks = 0;
             assert!(
                 exporter
-                    .publish(&group, plan, staged, key, &mut done)
+                    .export_checked(&group, &mut done, || {
+                        checks += 1;
+                        if checks == 2 {
+                            // Both verified stages exist. A peer wins before publication.
+                            assert_eq!(fs::read_dir(&dir)?.count(), 2);
+                            fs::write(&occupied, b"third-party")?;
+                        }
+                        Ok(())
+                    })
                     .is_err()
             );
             assert_eq!(done, 0);
@@ -688,6 +375,73 @@ mod tests {
             assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
             assert_eq!(fs::read(&occupied).unwrap(), b"third-party");
         }
+    }
+
+    #[test]
+    fn reused_still_changed_during_companion_staging_rejects_the_group() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let src = root.join("src");
+        let dst = root.join("dst");
+        tidy_fixtures::populate("G04", &src);
+        let (mut files, _) = scanner::scan(
+            &src,
+            true,
+            0,
+            false,
+            &FiltersConfig::default(),
+            &LivePhotoConfig::default(),
+        )
+        .unwrap();
+        scanner::pair_live_photos(&mut files, &LivePhotoConfig::default());
+        dedup::compute_hashes_parallel(&mut files, 1, false).unwrap();
+        let still = files
+            .iter()
+            .find(|f| f.source_path.ends_with("live.jpg"))
+            .unwrap();
+        let clip = files
+            .iter()
+            .find(|f| f.source_path.ends_with("live.mov"))
+            .unwrap();
+        assert_eq!(still.live_pair.as_ref(), Some(&clip.source_path));
+        tidy_fixtures::seed(
+            "G04",
+            &src,
+            &dst,
+            &still.capture_time.format("%Y%m%d%H%M%S").to_string(),
+        );
+        let before = tidy_fixtures::snapshot(&dst);
+        let mut exporter = Exporter {
+            target: &dst,
+            dry_run: false,
+            dedup: true,
+            compare: true,
+            seen: HashMap::new(),
+            planner: Planner::default(),
+            stats: ExportStats::default(),
+        };
+        let (mut checks, mut done) = (0, 0);
+        let result = exporter.export_checked(&[still, clip], &mut done, || {
+            checks += 1;
+            if checks == 2 {
+                fs::write(&still.source_path, vec![42; still.file_size as usize])?;
+                filetime::set_file_mtime(
+                    &still.source_path,
+                    filetime::FileTime::from_system_time(still.modified),
+                )?;
+                still.check_version()?;
+            }
+            Ok(())
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("跳过前源文件已变化")
+        );
+        assert_eq!(done, 0);
+        assert!(exporter.seen.is_empty());
+        assert_eq!(before, tidy_fixtures::snapshot(&dst));
     }
 
     #[test]

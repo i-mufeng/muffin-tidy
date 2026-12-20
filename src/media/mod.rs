@@ -17,7 +17,7 @@ pub struct MediaFile {
     pub time_source: TimeSource,
     pub content_id: Option<String>,
     pub live_pair: Option<PathBuf>,
-    pub file_hash: Option<String>,
+    pub file_hash: Option<[u8; 32]>,
     pub file_size: u64,
     pub modified: std::time::SystemTime,
 }

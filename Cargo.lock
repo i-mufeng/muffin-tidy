@@ -594,7 +594,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "walkdir",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -988,12 +987,17 @@ dependencies = [
 name = "tidy-core"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "chrono",
+ "dunce",
+ "filetime",
  "quick-xml",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tidy-fixtures",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

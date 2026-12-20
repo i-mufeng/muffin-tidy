@@ -70,9 +70,13 @@ pub enum TimeSource {
     Unknown,
 }
 
+pub mod copy;
 pub mod format;
 pub mod motion;
 pub mod pairing;
+pub mod paths;
+pub mod plan;
+pub mod staging;
 pub mod time;
 pub use time::TimeEvidence;
 
