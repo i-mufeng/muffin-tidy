@@ -40,11 +40,16 @@ pub(super) fn freeze(db: &Connection, r: &Revision) -> Result<Frozen> {
         .iter()
         .filter(|m| matches!(m.role.as_str(), "photo" | "still" | "embedded"));
     let m = main.next().context("缺少静态封面")?;
+    let motion = a.members.iter().find(|x| x.role == "motion");
+    // Eligibility only. The host must separately verify/decode the primary
+    // HEIC item from the locked original, including transforms and colour.
+    let heic_pair =
+        m.ext == "heic" && m.role == "still" && motion.is_some_and(|clip| clip.ext == "mov");
     ensure!(
         main.next().is_none()
-            && matches!(m.ext.as_str(), "jpg" | "jpeg" | "png")
+            && (matches!(m.ext.as_str(), "jpg" | "jpeg" | "png") || heic_pair)
             && (m.role != "embedded" || m.ext != "png"),
-        "仅支持 JPEG 和静态 PNG 封面"
+        "仅支持 JPEG、静态 PNG 和已核验的 HEIC + MOV 封面"
     );
     ensure!(
         a.members.iter().filter(|x| x.role == "motion").count() == usize::from(m.role == "still")
@@ -56,6 +61,7 @@ pub(super) fn freeze(db: &Connection, r: &Revision) -> Result<Frozen> {
     );
     let mut files = Vec::new();
     let mut primary = None;
+    let mut motion_sha = None;
     for file in &a.members {
         let hash:String=db.query_row(
      "SELECT sha256 FROM files JOIN locations USING(file_id) CROSS JOIN library
@@ -64,12 +70,18 @@ pub(super) fn freeze(db: &Connection, r: &Revision) -> Result<Frozen> {
         if file.file_id == m.file_id {
             primary = Some(hash.clone());
         }
+        if file.role == "embedded"
+            || (file.role == "motion" && matches!(file.ext.as_str(), "mov" | "mp4"))
+        {
+            motion_sha = Some(hash.clone());
+        }
         files.push((&file.file_id, &file.role, file.ordinal, hash, file.bytes));
     }
     Ok(Frozen {
         revision: r.clone(),
         file_id: m.file_id.clone(),
         sha256: primary.context("封面不可用")?,
+        motion_sha,
         role: m.role.clone(),
         ext: m.ext.clone(),
         bytes: m.bytes,
@@ -82,6 +94,14 @@ impl Catalog {
         self.check_roots()?;
         let frozen = freeze(&self.conn, r)?;
         self.file_path(&frozen.file_id)?;
+        if frozen.role == "still" {
+            let clip: String = self.conn.query_row(
+                "SELECT file_id FROM asset_members WHERE asset_id=? AND asset_rev=? AND role='motion'",
+                params![r.asset_id, r.asset_rev],
+                |row| row.get(0),
+            )?;
+            self.file_path(&clip)?;
+        }
         Ok(frozen)
     }
 
@@ -201,25 +221,16 @@ impl Catalog {
                     && group.cache_digest.as_ref().is_none_or(|s| valid_digest(s)),
                 "复评摘要无效"
             );
-            let mut distinct = HashSet::new();
             for m in &group.members {
                 ensure!(
                     self.review_freeze(&m.revision)? == *m
-                        && seen.insert(m.revision.asset_id.clone())
-                        && distinct.insert(&m.sha256),
-                    "成员已失效、重复或仅凭封面无法区分"
+                        && seen.insert(m.revision.asset_id.clone()),
+                    "成员已失效或重复"
                 );
             }
-            let mut sorted = group.jpeg_sha.clone();
-            sorted.sort_unstable();
-            ensure!(sorted.windows(2).all(|w| w[0] != w[1]), "仅凭封面无法区分");
-            let intent_key = digest(&serde_json::to_vec(&(
-                "p10-cover-rank-v1",
-                self.library_id(),
-                sorted,
-            ))?);
+            let intent_key = group.intent(self.library_id())?;
             let reserved_micros = if group.mode == Mode::Send {
-                ledger::estimate(count)?
+                ledger::estimate(count + group.frames.len())?
             } else {
                 0
             };
@@ -263,7 +274,7 @@ pub(super) fn valid_digest(s: &str) -> bool {
 impl Plan {
     fn seal(&self) -> Result<String> {
         Ok(digest(&serde_json::to_vec(&(
-            "p10-cover-confirm-v1",
+            "p11-views-confirm-v1",
             ledger::PRICE_REV,
             &self.plan_id,
             self.pilot,

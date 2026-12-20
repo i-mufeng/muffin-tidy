@@ -36,6 +36,7 @@ fn group(n: u32) -> Group {
     Group {
         members: vec![],
         jpeg_sha: vec![hash(n * 2), hash(n * 2 + 1)],
+        frames: vec![],
         set_key: hash(format!("set-{n}")),
         request_key: hash(format!("body-{n}")),
         mode: Mode::Send,
@@ -795,5 +796,344 @@ fn pilot_receipt_is_local_to_the_bound_contract_and_independent_of_cache() -> Re
     c.review_configure("unlink", None, false, &limits(), T)?;
     assert_eq!(c.review_pilot_receipt(&account)?, None);
     assert!(c.review_accept_pilot(&account, &step).is_err());
+    Ok(())
+}
+
+#[test]
+fn only_submitted_views_are_legal_and_validation_never_waives_usage() -> Result<()> {
+    let (mut c, _index, _media) = library()?;
+    let mut g = shared_cover(&mut c)?;
+    g.frames.remove(3);
+    g.frames.remove(0);
+    let masks = g.view_masks()?;
+    assert_eq!(masks, [2, 1]);
+    let vote = serde_json::from_str::<Verdict>(
+        r#"{"v":1,"result":"rank","order":["A","B"],"evidence":[{"id":"B","view":"f1","tags":["blur"]},{"id":"A","view":"f2","tags":["peak_moment"]}]}"#,
+    )?;
+    vote.validate_views(&masks)?;
+    assert!(vote.validate(2).is_err());
+    for denied in [[2, 4], [1, 2], [0, 1], [3, 2], [2, 0]] {
+        assert!(vote.validate_views(&denied).is_err());
+    }
+    for (allowed, state) in [(false, "invalid"), (true, "ranked")] {
+        let mut request = g.clone();
+        if !allowed {
+            request.frames[0].slot = 1;
+        }
+        let p = c.review_plan(SESSION, "ctx", vec![request], T)?;
+        assert_eq!(p.total_micros, estimate(4)?);
+        c.review_confirm(&id(), SESSION, &p, T)?;
+        let a = claim(&mut c, &p, 0)?.unwrap();
+        let outcome = Outcome {
+            verdict: Some(vote.clone()),
+            ..billed()
+        };
+        assert_eq!(c.review_finish(&p, &a, &outcome, true, T)?.state, state);
+        assert_eq!(
+            c.review_cache_accepted(&g.set_key, &g.request_key, &hash(8), T)?,
+            allowed
+        );
+    }
+    assert_eq!(c.review_status(T)?.settled_micros, 120);
+    Ok(())
+}
+
+#[test]
+fn dynamic_receipts_cannot_be_reused_with_changed_views_or_promote_a_miss() -> Result<()> {
+    let (mut c, _index, _media) = library()?;
+    let g = shared_cover(&mut c)?;
+    let p = c.review_plan(SESSION, "ctx", vec![g.clone()], T)?;
+    c.review_confirm(&id(), SESSION, &p, T)?;
+    let a = claim(&mut c, &p, 0)?.unwrap();
+    c.review_finish(&p, &a, &billed(), true, T)?;
+    // Simulate the host accidentally reusing both keys for another subset.
+    for x in 0..4 {
+        let mut cached = Group {
+            mode: Mode::CacheOnly,
+            cache_digest: Some(hash(8)),
+            ..g.clone()
+        };
+        match x {
+            1 => {
+                cached.frames.pop();
+            }
+            2 => cached.frames[0].pts_100ns += 1,
+            3 => cached.frames[0].pixel_sha = hash("changed"),
+            _ => {}
+        }
+        let plan = c.review_plan(SESSION, "ctx", vec![cached], T)?;
+        assert_eq!(plan.total_micros, 0);
+        c.review_confirm(&id(), SESSION, &plan, T)?;
+        assert!(claim(&mut c, &plan, 0)?.is_none());
+        let s = c.review_status(T)?;
+        assert_eq!((s.used_count, s.reserved_micros), (1, 0));
+        assert_eq!(s.requests[0].state, if x == 0 { "cached" } else { "stale" });
+    }
+    let mut other = g.clone();
+    other.frames[0].pts_100ns += 1;
+    let plan = c.review_plan(SESSION, "ctx", vec![other], T)?;
+    c.review_confirm(&id(), SESSION, &plan, T)?;
+    assert!(
+        c.review_claim(
+            &id(),
+            SESSION,
+            &plan,
+            &plan.requests[0].request_id,
+            1,
+            Some(&hash(8)),
+            T
+        )?
+        .is_none()
+    );
+    let s = c.review_status(T)?;
+    assert_eq!((s.used_count, s.reserved_micros), (1, 0));
+    assert_eq!(s.requests[0].state, "stale");
+    Ok(())
+}
+
+#[test]
+fn unknown_frame_bill_survives_label_permutation_rebinding_and_reopening() -> Result<()> {
+    let (mut c, index, media) = library()?;
+    let mut g = shared_cover(&mut c)?;
+    let p = c.review_plan(SESSION, "ctx", vec![g.clone()], T)?;
+    c.review_confirm(&id(), SESSION, &p, T)?;
+    let a = claim(&mut c, &p, 0)?.unwrap();
+    let missing = Outcome {
+        usage: None,
+        ..billed()
+    };
+    assert_eq!(c.review_finish(&p, &a, &missing, true, T)?.state, "unknown");
+    drop(c);
+    let mut c = Catalog::open(index.path(), media.path())?;
+    let now = T + 86_400;
+    c.review_configure(&id(), Some("new-reference"), true, &limits(), now)?;
+    assert_eq!(c.review_status(now)?.unknown_micros, estimate(6)?);
+    g.members.reverse();
+    g.jpeg_sha.reverse();
+    g.frames.rotate_left(2);
+    for f in &mut g.frames {
+        f.asset_index = 1 - f.asset_index;
+        f.pts_100ns += 3;
+        f.decoder = "mf-v2".into();
+    }
+    g.set_key = hash("another account");
+    g.request_key = hash("another order");
+    g.refresh = true;
+    let same = c.review_plan("new", "ctx", vec![g.clone()], now)?;
+    assert_eq!(same.requests[0].intent_key, p.requests[0].intent_key);
+    assert!(c.review_confirm(&id(), "new", &same, now).is_err());
+    g.frames.remove(0);
+    let reduced = c.review_plan("new", "ctx", vec![g], now)?;
+    assert_ne!(reduced.requests[0].intent_key, p.requests[0].intent_key);
+    assert_eq!(reduced.total_micros, estimate(5)?);
+    Ok(())
+}
+
+#[test]
+fn pre_v14_v4_cache_without_scope_has_no_send_right_and_no_hit() -> Result<()> {
+    let (mut c, index, media) = library()?;
+    let p = reserved(&mut c, 1)?;
+    let a = claim(&mut c, &p, 0)?.unwrap();
+    c.review_finish(&p, &a, &billed(), true, T)?;
+    drop(c);
+    // Mimic opening a v4 library created before the frame-scope table.
+    rusqlite::Connection::open(index.path().join("catalog.sqlite"))?
+        .execute_batch("DROP TABLE review_view_scope")?;
+    let mut c = Catalog::open(index.path(), media.path())?;
+    let cache = pilot(&c, vec![cache_only(1)])?;
+    c.review_confirm(&id(), SESSION, &cache, T)?;
+    assert!(claim(&mut c, &cache, 0)?.is_none());
+    assert_eq!(c.review_status(T)?.requests[0].state, "stale");
+    assert_eq!(c.review_status(T)?.used_count, 1);
+    let fresh = reserved(&mut c, 1)?;
+    let a = claim(&mut c, &fresh, 0)?.unwrap();
+    c.review_finish(&fresh, &a, &billed(), true, T)?;
+    let g = &fresh.requests[0].group;
+    assert!(c.review_cache_accepted(&g.set_key, &g.request_key, &hash(8), T)?);
+    let dir = tempdir()?;
+    let snap = c.snapshot("snap", dir.path())?;
+    assert!(!fs::read_to_string(dir.path().join("library.jsonl"))?.contains("review_view_scope"));
+    for json in [false, true] {
+        let x = tempdir()?;
+        let y = tempdir()?;
+        let restored = Catalog::restore(dir.path(), &snap.digest, x.path(), y.path(), json)?;
+        assert!(!restored.review_cache_accepted(&g.set_key, &g.request_key, &hash(8), T)?);
+        assert_eq!(restored.review_status(T)?.settled_micros, 120);
+    }
+    Ok(())
+}
+
+// Use the public importer/assembler to bind fixture identities. The frame
+// metadata here is synthetic: codec and JPEG checks are native host tests.
+fn fixture_member(c: &mut Catalog, a: &tidy_catalog::decisions::Asset) -> Result<Frozen> {
+    let rev = |row: &tidy_catalog::decisions::Asset| Revision {
+        asset_id: row.asset_id.clone(),
+        asset_rev: row.asset_rev,
+        decision_rev: row.decision_rev,
+    };
+    let r = if a.state == "needs_review" {
+        assert!(c.review_freeze(&rev(a)).is_err());
+        rev(&c.revise_assets(&id(), &[rev(a)])?)
+    } else {
+        rev(a)
+    };
+    c.review_freeze(&r)
+}
+
+fn ingest_motion(c: &mut Catalog, path: &std::path::Path) -> Result<()> {
+    let batch = c
+        .inventory_source(&id(), path, &Default::default())?
+        .batch_id;
+    c.start_import(&id(), &batch, path)?;
+    c.assemble(&batch)?;
+    Ok(())
+}
+
+fn attach(g: &mut Group, member: Frozen, cover: &str) {
+    let asset_index = g.members.len();
+    let source_sha = member.motion_sha.clone().expect("a motion asset");
+    for slot in [1, 2] {
+        g.frames.push(Frame {
+            asset_index,
+            slot,
+            pts_100ns: if slot == 1 { 2_500_000 } else { 7_500_000 },
+            rotation: 90,
+            decoder: "mf-test-v1".into(),
+            source_sha: source_sha.clone(),
+            pixel_sha: hash(format!("pixels-{asset_index}-{slot}")),
+            jpeg_sha: hash(format!("jpeg-{asset_index}-{slot}")),
+        });
+    }
+    g.members.push(member);
+    g.jpeg_sha.push(hash(cover));
+}
+
+fn shared_cover(c: &mut Catalog) -> Result<Group> {
+    let src = tempdir()?;
+    tidy_fixtures::populate("G02", src.path());
+    ingest_motion(c, src.path())?;
+    let mut g = group(25);
+    g.jpeg_sha.clear();
+    for row in c.matching(&Query::default())? {
+        if matches!(row.members[0].name.as_str(), "alpha.jpg" | "beta.jpg") {
+            attach(&mut g, fixture_member(c, &row)?, "same-cover");
+        }
+    }
+    assert_eq!(g.members.len(), 2);
+    assert_eq!(g.members[0].sha256, g.members[1].sha256);
+    assert_ne!(g.members[0].motion_sha, g.members[1].motion_sha);
+    Ok(g)
+}
+
+#[test]
+fn frame_scope_requires_complete_distinguishable_sources_and_exact_grants() -> Result<()> {
+    let (mut c, _index, media) = library()?;
+    let g = shared_cover(&mut c)?;
+    let owner = c.asset(&g.members[0].revision.asset_id)?;
+    let clip = owner.members.iter().find(|m| m.role == "motion").unwrap();
+    let file = c.file_path(&clip.file_id)?;
+    assert!(
+        file.canonicalize()?
+            .starts_with(media.path().canonicalize()?)
+    );
+    let original = fs::read(&file)?;
+    fs::write(&file, &original[..original.len() - 1])?;
+    assert!(c.review_freeze(&g.members[0].revision).is_err());
+    fs::write(&file, original)?;
+    let plan = |spec| c.review_plan(SESSION, "ctx", vec![spec], T);
+    let p = plan(g.clone())?;
+    assert_eq!(g.view_masks()?, [3, 3]);
+    assert_eq!(p.total_micros, 27_034);
+    assert!(
+        pilot(
+            &c,
+            vec![Group {
+                members: vec![],
+                ..g.clone()
+            }]
+        )
+        .is_err()
+    );
+    let edits: &[fn(&mut Group)] = &[
+        |v: &mut Group| v.frames.clear(),
+        |v: &mut Group| v.frames.truncate(2),
+        |v: &mut Group| v.frames[0].asset_index = usize::MAX,
+        |v: &mut Group| v.frames[0].slot = 0,
+        |v: &mut Group| v.frames[1].slot = 3,
+        |v: &mut Group| v.frames[0].pts_100ns = -1,
+        |v: &mut Group| v.frames[1].pts_100ns = 100_000_001,
+        |v: &mut Group| v.frames[1].pts_100ns = v.frames[0].pts_100ns,
+        |v: &mut Group| v.frames[0].rotation = 45,
+        |v: &mut Group| v.frames[0].rotation = 180,
+        |v: &mut Group| v.frames[0].decoder.clear(),
+        |v: &mut Group| v.frames[0].decoder.push('B'),
+        |v: &mut Group| v.frames[0].pixel_sha = v.frames[1].pixel_sha.clone(),
+        |v: &mut Group| v.frames[0].jpeg_sha = v.frames[1].jpeg_sha.clone(),
+        |v: &mut Group| v.frames[0].source_sha = v.frames[2].source_sha.clone(),
+        |v: &mut Group| v.frames.swap(0, 1),
+        |v: &mut Group| v.frames[0].slot = 2,
+        |v: &mut Group| v.frames[0].jpeg_sha = "bad".into(),
+        |v: &mut Group| {
+            v.frames[2].jpeg_sha = v.frames[0].jpeg_sha.clone();
+            v.frames[3].jpeg_sha = v.frames[1].jpeg_sha.clone();
+        },
+    ];
+    for edit in edits {
+        let mut bad = g.clone();
+        edit(&mut bad);
+        assert!(plan(bad).is_err());
+    }
+    let mut changed = p.clone();
+    changed.requests[0].group.frames[0].pts_100ns += 1;
+    assert!(c.review_confirm(&id(), SESSION, &changed, T).is_err());
+    c.review_confirm(&id(), SESSION, &p, T)?;
+    let mut removed = p.clone();
+    removed.requests[0].group.frames.remove(0);
+    assert!(claim(&mut c, &removed, 0).is_err());
+    c.review_exclude(&id(), &[g.members[0].revision.clone()], true, T)?;
+    assert!(claim(&mut c, &p, 0)?.is_none());
+    assert_eq!(c.review_status(T)?.reserved_micros, 0);
+    Ok(())
+}
+
+#[test]
+fn embedded_and_confirmed_heic_pair_are_distinct_assets_in_a_twelve_image_request() -> Result<()> {
+    let (mut c, _index, _media) = library()?;
+    let mut g = shared_cover(&mut c)?;
+    let src = tempdir()?;
+    tidy_fixtures::populate("G01", src.path());
+    fs::remove_file(src.path().join("live.jpg"))?;
+    fs::write(
+        src.path().join("live.heic"),
+        b"\0\0\0\x14ftypheic\0\0\0\0heic",
+    )?;
+    ingest_motion(&mut c, src.path())?;
+    let rows = c.matching(&Query::default())?;
+    for name in ["motion.jpg", "live.heic"] {
+        let row = rows.iter().find(|r| r.members[0].name == name).unwrap();
+        let m = fixture_member(&mut c, row)?;
+        assert_eq!(
+            m.motion_sha.as_ref() == Some(&m.sha256),
+            name == "motion.jpg"
+        );
+        attach(&mut g, m, name);
+    }
+    let p = c.review_plan(SESSION, "ctx", vec![g.clone()], T)?;
+    assert_eq!(p.total_micros, 41_780);
+    assert_eq!(p.requests[0].group.view_masks()?, [3, 3, 3, 3]);
+    let mut ceiling = limits();
+    ceiling.batch_micros = p.total_micros - 1;
+    c.review_configure(&id(), Some(KEY), true, &ceiling, T)?;
+    let above = c.review_plan(SESSION, "ctx", vec![g.clone()], T)?;
+    assert!(c.review_confirm(&id(), SESSION, &above, T).is_err());
+    assert_eq!(c.review_status(T)?.reserved_count, 0);
+    g.frames.pop();
+    let lower = c.review_plan(SESSION, "ctx", vec![g], T)?;
+    c.review_confirm(&id(), SESSION, &lower, T)?;
+    let status = c.review_status(T)?;
+    assert_eq!(
+        (status.reserved_count, status.reserved_micros),
+        (1, estimate(11)?)
+    );
     Ok(())
 }

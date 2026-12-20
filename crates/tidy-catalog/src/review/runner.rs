@@ -3,7 +3,7 @@
 //! No lock or transaction here spans network I/O.
 use super::*;
 use ledger::{
-    PRICE_REV, accept, accepted, advance_clock, charge_state, check_dispatch, day, deadline,
+    PRICE_REV, accept, accepted_group, advance_clock, charge_state, check_dispatch, day, deadline,
     expire, next_seq, pause, release, request_status, revoke, summary,
 };
 use rusqlite::TransactionBehavior::Immediate;
@@ -82,10 +82,9 @@ fn reserve(db: &Connection, plan: &Plan, now: i64) -> Result<()> {
         let (mode, state) = match g.mode {
             Mode::LocalOnly => ("local_only", "local"),
             Mode::CacheOnly => {
-                let valid = accepted(
+                let valid = accepted_group(
                     db,
-                    &g.set_key,
-                    &g.request_key,
+                    g,
                     g.cache_digest.as_ref().context("缓存摘要不存在")?,
                     now,
                 )?;
@@ -179,13 +178,14 @@ impl Catalog {
             );
             if check_plan(&tx, plan, now).is_err() || check_dispatch(&tx, now).is_err() {
                 revoke(&tx, Some(&plan.plan_id), None, "stale", now)?;
-            } else if !r.group.refresh
-                && cache_digest
-                    .map(|d| accepted(&tx, &r.group.set_key, &r.group.request_key, d, now))
-                    .transpose()?
-                    .unwrap_or(false)
-            {
-                release(&tx, request_id, "cache_hit", "cached")?;
+            } else if let Some(payload) = cache_digest.filter(|_| !r.group.refresh) {
+                // The host found a late hit. If that receipt refers to a
+                // different scope, stop here rather than issuing a new grant.
+                if accepted_group(&tx, &r.group, payload, now)? {
+                    release(&tx, request_id, "cache_hit", "cached")?;
+                } else {
+                    release(&tx, request_id, "stale", "stale")?;
+                }
                 finish_plan(&tx, &plan.plan_id)?;
             } else {
                 ensure!(
@@ -296,7 +296,13 @@ impl Catalog {
         } else {
             let group = &plan.requests[before.request_no as usize].group;
             match outcome.verdict.as_ref() {
-                Some(v) if error.is_none() && v.validate(group.jpeg_sha.len()).is_ok() => {
+                Some(v)
+                    if error.is_none()
+                        && group
+                            .view_masks()
+                            .and_then(|m| v.validate_views(&m))
+                            .is_ok() =>
+                {
                     if let Some(payload) = outcome
                         .cache_digest
                         .as_ref()

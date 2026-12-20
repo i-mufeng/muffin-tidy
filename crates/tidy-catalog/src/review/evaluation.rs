@@ -33,7 +33,7 @@ pub struct Comparison {
     pub flips: usize,
 }
 
-fn winner(row: &Observation, items: &[String]) -> Result<Option<String>> {
+fn winner(row: &Observation, items: &[String], mask: u8) -> Result<Option<String>> {
     let n = items.len();
     ensure!(
         (2..=4).contains(&n)
@@ -42,7 +42,7 @@ fn winner(row: &Observation, items: &[String]) -> Result<Option<String>> {
         "复评候选与冻结清单不同"
     );
     if let Some(result) = &row.result {
-        result.validate(n)?;
+        result.validate_views(&[mask; 4][..n])?;
         if let Verdict::Rank { order, .. } = result {
             let index = (order[0].as_bytes()[0] - b'A') as usize;
             return Ok(Some(row.mapping[index].clone()));
@@ -77,13 +77,13 @@ pub fn compare(references: &[ReferenceGroup], rows: &[Sample]) -> Result<Compari
             report.not_submitted += 1;
             continue;
         };
-        let first = winner(primary, &p.candidates)?;
+        let first = winner(primary, &p.candidates, 0)?;
         if let Some(swap) = &row.swapped {
             ensure!(
                 primary.mapping.iter().rev().eq(&swap.mapping),
                 "位置对照必须使用同一候选的逆序"
             );
-            let other = winner(swap, &p.candidates)?;
+            let other = winner(swap, &p.candidates, 0)?;
             if let (Some(a), Some(b)) = (&first, &other) {
                 report.swaps_compared += 1;
                 report.flips += usize::from(a != b);
@@ -108,10 +108,207 @@ pub fn compare(references: &[ReferenceGroup], rows: &[Sample]) -> Result<Compari
     Ok(report)
 }
 
+/// Paired development observations, never a source of trainable preferences.
+/// Timing entries are ordered by the same anonymous labels as both requests.
+pub struct MotionSample {
+    pub local: Prediction,
+    pub cover: Option<Observation>,
+    pub motion: Option<Observation>,
+    /// (duration, first and second actual presentation time) in 100 ns.
+    pub timings: Vec<(i64, [i64; 2])>,
+}
+#[derive(Serialize, Debug, Default)]
+pub struct Arm {
+    pub metrics: Metrics,
+    pub requests: usize,
+    pub images: usize,
+    pub reserved_micros: i64,
+    pub abstained: usize,
+    pub invalid: usize,
+    pub not_submitted: usize,
+}
+#[derive(Serialize, Debug)]
+pub struct MotionComparison {
+    pub events: usize,
+    pub cover: Arm,
+    pub motion: Arm,
+    pub paired_winners: usize,
+    pub changed_winners: usize,
+    pub measured_frames: usize,
+    pub max_pts_error_100ns: i64,
+}
+
+/// Frozen cover and full (two extra frames per member) arms. Missing, invalid
+/// or abstained comparisons keep the local fallback in the denominator.
+pub fn compare_motion(
+    references: &[ReferenceGroup],
+    rows: &[MotionSample],
+) -> Result<MotionComparison> {
+    // Both arms can overwrite the winner. Validate the original baseline first.
+    evaluate(
+        references,
+        &rows.iter().map(|r| r.local.clone()).collect::<Vec<_>>(),
+    )?;
+    let mut report = MotionComparison {
+        events: references
+            .iter()
+            .map(|r| &r.event_id)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        cover: Arm::default(),
+        motion: Arm::default(),
+        paired_winners: 0,
+        changed_winners: 0,
+        measured_frames: 0,
+        max_pts_error_100ns: 0,
+    };
+    let mut covers = Vec::new();
+    let mut clips = Vec::new();
+    for row in rows {
+        let p = &row.local;
+        let count = p.candidates.len();
+        ensure!(
+            (2..=4).contains(&count) && p.cloud_winner.is_none() && !p.fallback,
+            "动态对照基线无效"
+        );
+        if let (Some(a), Some(b)) = (&row.cover, &row.motion) {
+            ensure!(a.mapping == b.mapping, "附帧对照必须固定排列");
+        }
+        ensure!(
+            row.timings.len() == if row.motion.is_some() { count } else { 0 },
+            "动态样本时间未对齐"
+        );
+        for &(duration, [a, b]) in &row.timings {
+            ensure!(
+                (1..=100_000_000).contains(&duration) && 0 <= a && a < b && b <= duration,
+                "动态时间异常"
+            );
+            report.measured_frames += 2;
+            report.max_pts_error_100ns = report
+                .max_pts_error_100ns
+                .max((a - duration / 4).abs())
+                .max((b - 3 * duration / 4).abs());
+        }
+        for (arm, observed, mask, out) in [
+            (&mut report.cover, &row.cover, 0, &mut covers),
+            (&mut report.motion, &row.motion, 3, &mut clips),
+        ] {
+            let mut prediction = p.clone();
+            prediction.fallback = true;
+            if let Some(obs) = observed {
+                let images = if mask == 0 { count } else { count * 3 };
+                arm.requests += 1;
+                arm.images += images;
+                arm.reserved_micros += super::estimate(images)?;
+                if let Some(id) = winner(obs, &p.candidates, mask)? {
+                    prediction.winner = Some(id.clone());
+                    prediction.cloud_winner = Some(id);
+                    prediction.fallback = false;
+                } else if obs.result.is_none() {
+                    arm.invalid += 1;
+                } else {
+                    arm.abstained += 1;
+                }
+            } else {
+                arm.not_submitted += 1;
+            }
+            out.push(prediction);
+        }
+    }
+    report.cover.metrics = evaluate(references, &covers)?;
+    report.motion.metrics = evaluate(references, &clips)?;
+    for (a, b) in covers.iter().zip(&clips) {
+        if let (Some(x), Some(y)) = (&a.cloud_winner, &b.cloud_winner) {
+            report.paired_winners += 1;
+            report.changed_winners += usize::from(x != y);
+        }
+    }
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::review::{Evidence, Reason, Tag};
+    #[test]
+    fn thirty_independent_synthetic_motion_events_keep_both_denominators() -> Result<()> {
+        let mut refs = Vec::new();
+        let mut rows = Vec::new();
+        for i in 0..30 {
+            let group_id = format!("g{i}");
+            let ids = vec![format!("still{i}"), format!("motion{i}")];
+            refs.push(ReferenceGroup {
+                event_id: format!("e{i}"),
+                group_id: group_id.clone(),
+                members: ids.clone(),
+                first: Some(ids[1].clone()),
+                acceptable: vec![ids[1].clone()],
+                ..Default::default()
+            });
+            let mut clip = rank();
+            if let Verdict::Rank { evidence, .. } = &mut clip {
+                evidence[0].view = "f2".into();
+            }
+            let mut cover = rank();
+            if let Verdict::Rank { order, .. } = &mut cover {
+                order.reverse();
+            }
+            rows.push(MotionSample {
+                local: Prediction {
+                    group_id,
+                    members: ids.clone(),
+                    candidates: ids.clone(),
+                    winner: Some(ids[0].clone()),
+                    ..Default::default()
+                },
+                cover: Some(Observation {
+                    mapping: ids.clone(),
+                    result: Some(if i < 5 {
+                        Verdict::Abstain {
+                            v: 1,
+                            reason: Reason::TooSimilar,
+                        }
+                    } else {
+                        cover
+                    }),
+                }),
+                motion: Some(Observation {
+                    mapping: ids,
+                    result: (i != 29).then_some(clip),
+                }),
+                timings: vec![
+                    (20_000_000, [5_000_000, 15_000_000]),
+                    (20_000_000, [3_750_000, 13_750_000]),
+                ],
+            });
+        }
+        let r = compare_motion(&refs, &rows)?;
+        assert_eq!(
+            (r.events, r.paired_winners, r.changed_winners),
+            (30, 24, 24)
+        );
+        assert_eq!(
+            (r.cover.images, r.motion.images, r.measured_frames),
+            (60, 180, 120)
+        );
+        assert_eq!(
+            (r.cover.abstained, r.motion.invalid, r.max_pts_error_100ns),
+            (5, 1, 1_250_000)
+        );
+        assert_eq!(r.cover.reserved_micros, 30 * 17_204);
+        assert_eq!(r.motion.reserved_micros, 30 * 27_034);
+        assert_eq!(r.motion.metrics.end_to_end_top1.hits, 29);
+        assert_eq!(r.cover.metrics.end_to_end_top1.total, 30);
+        rows[6].local.winner = Some("not-in-group".into());
+        assert!(compare_motion(&refs, &rows).is_err());
+        rows[6].local.winner = Some("still6".into());
+        rows[0].motion.as_mut().unwrap().mapping.reverse();
+        assert!(compare_motion(&refs, &rows).is_err());
+        rows[0].motion.as_mut().unwrap().mapping.reverse();
+        rows[0].timings[0].1 = [20, 20];
+        assert!(compare_motion(&refs, &rows).is_err());
+        Ok(())
+    }
     fn rank() -> Verdict {
         Verdict::Rank {
             v: 1,

@@ -6,6 +6,7 @@ mod ledger;
 mod members;
 mod runner;
 mod schema;
+mod views;
 pub use api::*;
 pub use ledger::estimate;
 pub mod evaluation;
@@ -101,6 +102,8 @@ pub(super) fn reset_after_restore(db: &Connection, version: i64) -> Result<()> {
     revoke_session(db)?;
     db.execute_batch(
         "DELETE FROM review_pilot;
+         DELETE FROM review_view_scope;
+         DELETE FROM review_acceptance;
          UPDATE ai_policy SET cloud_enabled=0,account_binding=NULL,budget_micros=0,
             paused_reason='restored_requires_reconciliation';",
     )?;

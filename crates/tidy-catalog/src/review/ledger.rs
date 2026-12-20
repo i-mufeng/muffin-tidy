@@ -151,16 +151,35 @@ pub(super) fn pause(db: &Connection, reason: &str, now: i64) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn accepted(
+fn accepted(
     db: &Connection,
     set: &str,
     request: &str,
     payload: &str,
+    scope: Option<&str>,
     now: i64,
 ) -> Result<bool> {
     Ok(db.prepare_cached("SELECT 1 FROM review_acceptance a JOIN review_runtime t USING(cache_generation)
+ JOIN review_view_scope v USING(set_key)
  WHERE a.set_key=? AND a.request_key=? AND a.payload_digest=? AND a.accepted_at<=? AND a.accepted_at>?
- AND t.price_rev=? AND t.last_clock<=?")?.exists(params![set,request,payload,now,now.saturating_sub(7*DAY),PRICE_REV,now])?)
+ AND t.price_rev=? AND t.last_clock<=? AND (?8 IS NULL OR v.scope_digest=?8)")?
+        .exists(params![set,request,payload,now,now.saturating_sub(7*DAY),PRICE_REV,now,scope])?)
+}
+
+pub(super) fn accepted_group(
+    db: &Connection,
+    group: &Group,
+    payload: &str,
+    now: i64,
+) -> Result<bool> {
+    accepted(
+        db,
+        &group.set_key,
+        &group.request_key,
+        payload,
+        Some(&group.scope_digest()?),
+        now,
+    )
 }
 pub(super) fn accept(db: &Connection, group: &Group, payload: &str, now: i64) -> Result<()> {
     ensure!(members::valid_digest(payload), "结果摘要错误");
@@ -170,6 +189,10 @@ pub(super) fn accept(db: &Connection, group: &Group, payload: &str, now: i64) ->
     )?;
     db.execute("INSERT OR REPLACE INTO review_acceptance SELECT ?,?,?,cache_generation,? FROM review_runtime",
  params![group.set_key,group.request_key,payload,now])?;
+    db.execute(
+        "INSERT OR REPLACE INTO review_view_scope VALUES(?,?)",
+        params![group.set_key, group.scope_digest()?],
+    )?;
     Ok(())
 }
 pub(super) fn request_status(r: &rusqlite::Row) -> rusqlite::Result<RequestStatus> {
@@ -263,7 +286,7 @@ impl Catalog {
         payload: &str,
         now: i64,
     ) -> Result<bool> {
-        accepted(&self.conn, set, request, payload, now)
+        accepted(&self.conn, set, request, payload, None, now)
     }
     pub fn review_binding(&self) -> Result<Option<String>> {
         Ok(self

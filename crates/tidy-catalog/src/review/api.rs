@@ -104,6 +104,8 @@ pub struct Frozen {
     pub revision: Revision,
     pub file_id: String,
     pub sha256: String,
+    /// Whole motion member or, for an embedded clip, the containing JPEG.
+    pub motion_sha: Option<String>,
     pub role: String,
     pub ext: String,
     pub bytes: i64,
@@ -116,10 +118,30 @@ pub enum Mode {
     CacheOnly,
     Send,
 }
+/// Description of a native-produced still at a verified video timestamp.
+/// No paths, absolute times, or pixel buffers cross the ledger boundary.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Frame {
+    /// Zero-based index in the actual randomly labelled request.
+    pub asset_index: usize,
+    /// 1 or 2, preserving the intended sample even when just f2 was selected.
+    pub slot: u8,
+    pub pts_100ns: i64,
+    pub rotation: u16,
+    pub decoder: String,
+    pub source_sha: String,
+    pub pixel_sha: String,
+    pub jpeg_sha: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Group {
     pub members: Vec<Frozen>,
+    /// Exactly one cover digest per label, followed separately by the
+    /// explicitly selected frames in (asset_index, slot) order.
     pub jpeg_sha: Vec<String>,
+    pub frames: Vec<Frame>,
     pub set_key: String,
     pub request_key: String,
     pub mode: Mode,
@@ -215,6 +237,17 @@ impl Usage {
 impl Verdict {
     pub fn validate(&self, images: usize) -> Result<()> {
         ensure!((2..=4).contains(&images), "仅支持两到四张封面");
+        self.validate_views(&[0; 4][..images])
+    }
+
+    /// Masks follow label order, bit 0 = f1 and bit 1 = f2. All labels
+    /// include a cover. A vote remains one vote per asset, not per image.
+    pub fn validate_views(&self, masks: &[u8]) -> Result<()> {
+        let images = masks.len();
+        ensure!(
+            (2..=4).contains(&images) && masks.iter().all(|&m| m <= 3),
+            "候选或帧范围无效"
+        );
         match self {
             Self::Abstain { v, .. } => ensure!(*v == 1, "响应版本不匹配"),
             Self::Rank { v, order, evidence } => {
@@ -222,7 +255,7 @@ impl Verdict {
                     *v == 1 && order.len() == images && evidence.len() == images,
                     "未返回完整结果"
                 );
-                for label in &["A", "B", "C", "D"][..images] {
+                for (label, mask) in ["A", "B", "C", "D"].iter().zip(masks) {
                     ensure!(
                         order.iter().filter(|s| s == label).count() == 1,
                         "顺序标签无效"
@@ -232,8 +265,12 @@ impl Verdict {
                         .find(|e| e.id == *label)
                         .context("缺少证据")?;
                     ensure!(
-                        item.view == "cover"
-                            && (1..=3).contains(&item.tags.len())
+                        (match item.view.as_str() {
+                            "cover" => true,
+                            "f1" => mask & 1 != 0,
+                            "f2" => mask & 2 != 0,
+                            _ => false,
+                        }) && (1..=3).contains(&item.tags.len())
                             && item
                                 .tags
                                 .iter()

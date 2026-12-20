@@ -7,6 +7,7 @@ mod events;
 pub(super) use events::{Events, guard_preference, invalidate_if_linked};
 pub(crate) use events::{mark_history, reveal};
 
+const MOTION_PROTOCOL: &str = "vision-v1/motion-1/events-1";
 const PROTOCOL: &str = "vision-v1/rules-1/events-1";
 
 pub(crate) const SCHEMA: &str = r#"
@@ -66,6 +67,8 @@ pub struct TrialPlan {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Trial {
+    #[serde(default)]
+    pub motion: bool,
     pub trial_id: String,
     pub split: String,
     pub state: String,
@@ -123,7 +126,12 @@ struct Member {
     blocked: bool,
 }
 
-fn freeze(conn: &Connection, plan: &TrialPlan, graph: &Events) -> Result<Vec<Member>> {
+fn freeze(
+    conn: &Connection,
+    plan: &TrialPlan,
+    graph: &Events,
+    dynamic: bool,
+) -> Result<Vec<Member>> {
     let train = plan.split == "train";
     let mut members = Vec::new();
     let mut identities = HashMap::new();
@@ -164,6 +172,15 @@ fn freeze(conn: &Connection, plan: &TrialPlan, graph: &Events) -> Result<Vec<Mem
                 .iter()
                 .find(|m| m.role == "motion")
                 .map(|m| m.file_id.clone());
+            if dynamic {
+                ensure!(
+                    primary.is_some()
+                        && asset.members.iter().any(
+                            |m| m.role == "embedded" || (m.role == "still" && motion.is_some())
+                        ),
+                    "动态盲评仅接受完整的动态照片"
+                );
+            }
             if let Some(file) = primary.as_ref() {
                 let key = (file.clone(), motion.clone());
                 if let Some((prior, owner)) = identities.get(&key) {
@@ -193,6 +210,7 @@ fn freeze(conn: &Connection, plan: &TrialPlan, graph: &Events) -> Result<Vec<Mem
                 motion,
             });
         }
+        ensure!(!dynamic || frozen.len() >= 2, "动态盲评需至少两个不同资产");
         if train {
             let mut pair = [&group[0].asset_id, &group[1].asset_id];
             pair.sort_unstable();
@@ -206,10 +224,18 @@ fn freeze(conn: &Connection, plan: &TrialPlan, graph: &Events) -> Result<Vec<Mem
         members.extend(frozen);
     }
     for m in &mut members {
-        m.blocked |= m.primary.as_ref().is_some_and(|p| ambiguous.contains(p));
+        m.blocked |= !dynamic && m.primary.as_ref().is_some_and(|p| ambiguous.contains(p));
         ensure!(!train || !m.blocked, "训练只接受两张可独立比较的完整主图");
     }
     Ok(members)
+}
+
+fn membership_digest(members: &[Member], motion: bool) -> Result<String> {
+    Ok(digest(&if motion {
+        serde_json::to_vec(&(MOTION_PROTOCOL, members))?
+    } else {
+        serde_json::to_vec(members)?
+    }))
 }
 
 fn read_trial(conn: &Connection, key: &str, graph: &Events) -> Result<Trial> {
@@ -226,6 +252,7 @@ fn read_membership(
         "SELECT split,state,protocol,change_seq,membership_digest FROM ai_trials WHERE trial_id=?",
         [key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
     let mut trial = Trial {
+        motion: protocol == MOTION_PROTOCOL,
         trial_id: key.into(),
         split,
         state,
@@ -253,7 +280,7 @@ fn read_membership(
          WHERE m.trial_id=? ORDER BY m.ordinal"))?;
     let mut rows = stmt.query([key])?;
     let mut members = vec![];
-    let mut invalid = protocol != PROTOCOL;
+    let mut invalid = protocol != PROTOCOL && (!trial.motion || trial.split == "train");
     while let Some(r) = rows.next()? {
         let revision = Revision {
             asset_id: r.get(2)?,
@@ -300,7 +327,7 @@ fn read_membership(
         group.blocked |= member.blocked;
         members.push(member);
     }
-    if (invalid || members.is_empty() || digest(&serde_json::to_vec(&members)?) != expected)
+    if (invalid || members.is_empty() || membership_digest(&members, trial.motion)? != expected)
         && trial.state != "withdrawn"
     {
         trial.state = "invalid".into();
@@ -434,9 +461,25 @@ impl Catalog {
     /// The caller supplies group boundaries from the neutral timeline, not
     /// answers or suggested groups. The catalog owns event ids and permutation.
     pub fn trial_open(&mut self, op: &str, input: &TrialPlan) -> Result<Trial> {
+        self.trial_open_layer(op, input, false)
+    }
+    /// A motion preference may never train or score a static model.
+    pub fn trial_open_motion(&mut self, op: &str, input: &TrialPlan) -> Result<Trial> {
+        ensure!(
+            matches!(input.split.as_str(), "dev" | "test"),
+            "动态盲评不能作为封面训练样本"
+        );
+        self.trial_open_layer(op, input, true)
+    }
+    fn trial_open_layer(&mut self, op: &str, input: &TrialPlan, dynamic: bool) -> Result<Trial> {
+        let action = if dynamic {
+            "trial_open_motion"
+        } else {
+            "trial_open"
+        };
         self.check_roots()?;
         let tx = self.conn.transaction()?;
-        if let Some(key) = receipt::<String>(&tx, "trial_open", op, input)? {
+        if let Some(key) = receipt::<String>(&tx, action, op, input)? {
             return read_trial(&tx, &key, &Events::collect(&tx, &[])?);
         }
         ensure!(seq(&tx)? == input.seq, "图库视图已变化，请重新加载");
@@ -460,18 +503,18 @@ impl Catalog {
             }
             Events::collect(&tx, &joined.into_values().collect::<Vec<_>>())?
         };
-        let members = freeze(&tx, input, &graph)?;
+        let members = freeze(&tx, input, &graph, dynamic)?;
         let key = id();
         let version = bump(&tx)?;
         tx.execute(
             "INSERT INTO ai_trials VALUES(?,?,?,'open',?,?,?)",
             params![
                 key,
-                PROTOCOL,
+                if dynamic { MOTION_PROTOCOL } else { PROTOCOL },
                 input.split,
                 version,
                 version,
-                digest(&serde_json::to_vec(&members)?)
+                membership_digest(&members, dynamic)?
             ],
         )?;
         for (ordinal, m) in members.iter().enumerate() {
@@ -494,7 +537,7 @@ impl Catalog {
         }
         let trial = read_trial(&tx, &key, &Events::collect(&tx, &[])?)?;
         ensure!(trial.state == "open", "试验成员状态已变化");
-        save_receipt(&tx, "trial_open", op, input, &key)?;
+        save_receipt(&tx, action, op, input, &key)?;
         tx.commit()?;
         Ok(trial)
     }
@@ -537,6 +580,7 @@ impl Catalog {
         ensure!(*profile == Profile::default(), "试验仅支持预注册的本地规则");
         let tx = self.conn.transaction()?;
         let trial = read_trial(&tx, key, &Events::collect(&tx, &[])?)?;
+        ensure!(!trial.motion, "动态盲评不能生成封面报告");
         ensure!(trial.split == "dev", "仅开发事件可查看报告，测试集尚未解封");
         if trial.state == "consumed" {
             return Ok(serde_json::from_str(&baseline_summary(&tx, key)?)?);
@@ -616,7 +660,7 @@ fn checked_comparison(
 ) -> Result<(Trial, Option<semantic::Comparison>)> {
     let t = read_membership(conn, key, &Events::collect(conn, &[])?, false)?;
     ensure!(
-        t.split == "dev" && matches!(t.state.as_str(), "sealed" | "consumed"),
+        !t.motion && t.split == "dev" && matches!(t.state.as_str(), "sealed" | "consumed"),
         "仅已封存的开发集可对照候选"
     );
     let summary: Option<String> = conn

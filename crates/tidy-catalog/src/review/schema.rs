@@ -83,4 +83,10 @@ CREATE TABLE IF NOT EXISTS review_acceptance(
  cache_generation INTEGER NOT NULL, accepted_at INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX IF NOT EXISTS review_expire ON review_acceptance(accepted_at);
+-- Keep pre-P11 v4 tables readable without adding a column to historical
+-- receipts. A legacy receipt without this binding cannot authorize a hit.
+CREATE TABLE IF NOT EXISTS review_view_scope(
+ set_key TEXT PRIMARY KEY REFERENCES review_acceptance(set_key) ON DELETE CASCADE,
+ scope_digest TEXT NOT NULL
+) STRICT;
 "#;
