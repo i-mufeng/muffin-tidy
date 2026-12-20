@@ -45,7 +45,7 @@ pub mod intake;
 pub mod protection;
 pub mod publish;
 pub mod recovery;
-mod review;
+pub mod review;
 pub fn directory_identity(path: &Path) -> Result<(PathBuf, String)> {
     let dir = checked_root(path)?;
     let stamp = identity(&dir)?;

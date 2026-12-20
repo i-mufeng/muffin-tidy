@@ -1,10 +1,18 @@
 //! Durable evidence and the non-portable, per-session review controls.
 use super::*;
 
+mod api;
+mod ledger;
+mod members;
+mod runner;
 mod schema;
+pub use api::*;
+pub use ledger::estimate;
+pub mod evaluation;
 
 pub(super) fn install(db: &Connection) -> Result<()> {
     db.execute_batch(schema::SCHEMA)?;
+    db.execute_batch(schema::LOCAL)?;
     db.execute_batch(analysis::trials::SCHEMA)?;
     db.execute_batch("CREATE INDEX ai_exposure_watermark ON ai_exposures(exposure_seq);")?;
     Ok(())
@@ -49,6 +57,11 @@ pub(super) fn validate(db: &Connection) -> Result<()> {
 /// Called under the single-writer lock after reopening or restoring a catalog.
 /// No send grant survives closing. A dispatch may already have reached the provider.
 pub(super) fn revoke_session(db: &Connection) -> Result<()> {
+    db.execute_batch(schema::LOCAL)?;
+    db.execute(
+        "UPDATE ai_policy SET review_generation=review_generation+1",
+        [],
+    )?;
     let mut list = db.prepare(
         "SELECT attempt_id FROM ai_charges WHERE state IN ('reserved','dispatching') ORDER BY charge_seq"
     )?;
@@ -87,8 +100,15 @@ pub(super) fn reset_after_restore(db: &Connection, version: i64) -> Result<()> {
     }
     revoke_session(db)?;
     db.execute_batch(
-        "UPDATE ai_policy SET cloud_enabled=0,account_binding=NULL,budget_micros=0,
+        "DELETE FROM review_pilot;
+         UPDATE ai_policy SET cloud_enabled=0,account_binding=NULL,budget_micros=0,
             paused_reason='restored_requires_reconciliation';",
     )?;
     validate(db)
+}
+
+/// A cache clear is not a session close. Reject the verdict but keep
+/// dispatches addressable so a late, reliable usage can still settle.
+pub(crate) fn clear_analysis(db: &Connection) -> Result<()> {
+    ledger::invalidate(db, chrono::Utc::now().timestamp(), true)
 }

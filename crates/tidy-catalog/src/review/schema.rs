@@ -61,3 +61,26 @@ CREATE TABLE ai_history(
  report_id TEXT PRIMARY KEY, protocol TEXT NOT NULL, summary TEXT NOT NULL CHECK(json_valid(summary))
 ) STRICT;
 "#;
+
+// Nonportable controls and cache receipts. Added idempotently on opening
+// pre-P10 v4 libraries without changing any manifest column or user_version.
+pub(super) const LOCAL: &str = r#"
+CREATE TABLE IF NOT EXISTS review_runtime(
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+ batch_limit INTEGER NOT NULL DEFAULT 0, count_limit INTEGER NOT NULL DEFAULT 0,
+ cache_generation INTEGER NOT NULL DEFAULT 0, last_clock INTEGER NOT NULL DEFAULT 0,
+ price_rev TEXT NOT NULL DEFAULT ''
+) STRICT;
+INSERT OR IGNORE INTO review_runtime(singleton) VALUES(1);
+CREATE TABLE IF NOT EXISTS review_cleanup(binding TEXT PRIMARY KEY) STRICT;
+CREATE TABLE IF NOT EXISTS review_retired(binding_digest TEXT PRIMARY KEY) STRICT;
+CREATE TABLE IF NOT EXISTS review_pilot(
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+ account TEXT NOT NULL, payload_digest TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS review_acceptance(
+ set_key TEXT PRIMARY KEY, request_key TEXT NOT NULL, payload_digest TEXT NOT NULL,
+ cache_generation INTEGER NOT NULL, accepted_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS review_expire ON review_acceptance(accepted_at);
+"#;

@@ -4,8 +4,8 @@ use super::*;
 use evaluation::{Metrics, ReferenceGroup};
 
 mod events;
-pub(crate) use events::mark_history;
-pub(super) use events::{Events, guard_preference, invalidate_if_linked, reveal};
+pub(super) use events::{Events, guard_preference, invalidate_if_linked};
+pub(crate) use events::{mark_history, reveal};
 
 const PROTOCOL: &str = "vision-v1/rules-1/events-1";
 
@@ -108,11 +108,7 @@ pub(super) fn reset_models(conn: &Connection, clear: bool) -> Result<()> {
         [],
     )?;
     if clear {
-        crate::review::revoke_session(conn)?;
-        conn.execute(
-            "UPDATE ai_policy SET review_generation=review_generation+1 WHERE singleton=1",
-            [],
-        )?;
+        crate::review::clear_analysis(conn)?;
     }
     Ok(())
 }

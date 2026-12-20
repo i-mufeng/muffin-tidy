@@ -289,7 +289,7 @@ pub(crate) fn mark_history(conn: &Connection) -> Result<()> {
 
 /// Called in the same transaction that constructs a recommendation page. A
 /// failed write must abort the page. New exposures never invalidate paging.
-pub(in crate::analysis) fn reveal<'a>(
+pub(crate) fn reveal<'a>(
     conn: &Connection,
     assets: impl IntoIterator<Item = &'a Asset>,
 ) -> Result<()> {
