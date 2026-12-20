@@ -6,7 +6,7 @@ use tidy_core::motion::{motion_photo_offset_in, parse_xmp, read_jpeg_xmp_from};
 
 pub fn read_xmp_data(path: &Path) -> (bool, Option<String>) {
     File::open(path)
-        .and_then(|mut file| tidy_core::motion::read_xmp_data(&mut file))
+        .and_then(|mut file| tidy_core::motion::read_xmp_data(&mut file, tidy_core::Policy::Cli017))
         .unwrap_or_default()
 }
 

@@ -114,11 +114,49 @@ fn jpeg_xmp(file: &mut File) -> std::io::Result<Option<Xmp>> {
     Ok(read_jpeg_xmp_from(file)?.and_then(|xml| parse_xmp(&xml)))
 }
 
-pub fn read_xmp_data(file: &mut File) -> std::io::Result<(bool, Option<String>)> {
+pub fn read_xmp_data(
+    file: &mut File,
+    policy: crate::Policy,
+) -> std::io::Result<(bool, Option<String>)> {
     let Some(xmp) = jpeg_xmp(file)? else {
         return Ok((false, None));
     };
-    Ok((verified_offset(file, &xmp)?.is_some(), xmp.identifier))
+    let offset = verified_offset(file, &xmp);
+    motion_info(policy, xmp.identifier, offset)
+}
+
+fn motion_info(
+    policy: crate::Policy,
+    id: Option<String>,
+    offset: std::io::Result<Option<u64>>,
+) -> std::io::Result<(bool, Option<String>)> {
+    // The CLI can still use an Apple ID from APP1 if probing the MP4 tail
+    // fails. A workspace refresh must surface that read error to the registry.
+    match offset {
+        Ok(offset) => Ok((offset.is_some(), id)),
+        Err(_) if policy == crate::Policy::Cli017 => Ok((false, id)),
+        Err(error) => Err(error),
+    }
+}
+
+#[test]
+fn unreadable_motion_tail_preserves_only_the_cli_identifier() {
+    use crate::Policy;
+    let probe = |mode| {
+        motion_info(
+            mode,
+            Some("apple".into()),
+            Err(std::io::ErrorKind::UnexpectedEof.into()),
+        )
+    };
+    assert_eq!(
+        probe(Policy::Cli017).unwrap(),
+        (false, Some("apple".into()))
+    );
+    assert_eq!(
+        probe(Policy::Workspace023).unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
 }
 
 pub fn motion_photo_offset_in(file: &mut File) -> Option<u64> {
