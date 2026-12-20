@@ -522,13 +522,8 @@ fn semantic_event(
             "j.jpg", "k.jpg",
         ],
     )?;
+    analyze_semantic_frames(c, &a)?;
     for (i, item) in a.iter().enumerate() {
-        analyze(
-            c,
-            item,
-            Some(&frame(127, 25 - i as u8)),
-            &Profile::default(),
-        )?;
         // Scripted orthogonal descriptors. They are independent of the gold
         // labels and deliberately do not measure encoder accuracy.
         let mut vector = [0.; 384];
@@ -545,6 +540,51 @@ fn semantic_event(
     Ok(a)
 }
 
+fn analyze_semantic_frames(c: &mut Catalog, assets: &[Asset]) -> Result<()> {
+    for (i, item) in assets.iter().enumerate() {
+        analyze(
+            c,
+            item,
+            Some(&frame(127, 25 - i as u8)),
+            &Profile::default(),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn semantic_comparison_cannot_refreeze_a_different_cpu_baseline() -> Result<()> {
+    let (_temp, mut c) = library()?;
+    let mut features = Default::default();
+    let a = semantic_event(&mut c, "first", &mut features)?;
+    let b = semantic_event(&mut c, "second", &mut features)?;
+    let trial = open(&mut c, "dev", &[&a, &b])?;
+    let trial = c.trial_choice(&id(), &label(&trial, 0, "choose"))?;
+    let key = c.trial_choice(&id(), &label(&trial, 1, "choose"))?.trial_id;
+    let baseline = c.trial_report(&key, &Profile::default())?;
+    assert_eq!(baseline.unscored, 0);
+    edit(&mut c, "clear", &[], None)?;
+    analyze_semantic_frames(&mut c, &a)?;
+    // One complete algorithm group would otherwise suffice to freeze all arms.
+    assert_eq!(c.comparison_inputs(&key)?, vec![a]);
+    let before = c.change_seq()?;
+    let err = c.trial_comparison(&key, &features).unwrap_err();
+    assert!(err.to_string().contains("补齐原试验的 CPU 分析"));
+    assert!(c.saved_comparison(&key)?.is_none());
+    assert_eq!(c.trial_report(&key, &Profile::default())?, baseline);
+    assert_eq!(c.change_seq()?, before);
+    analyze_semantic_frames(&mut c, &b)?;
+    let result = c.trial_comparison(&key, &features)?;
+    assert_eq!(result.baseline, baseline);
+    assert_eq!(result.semantic_groups, 2);
+    edit(&mut c, "clear", &[], None)?;
+    assert_eq!(
+        c.trial_comparison(&key, &Default::default())?.baseline,
+        baseline
+    );
+    Ok(())
+}
+
 #[test]
 fn cancelling_semantic_comparison_even_at_commit_preserves_a_retryable_trial() -> Result<()> {
     for consumed in [false, true] {
@@ -559,7 +599,7 @@ fn cancelling_semantic_comparison_even_at_commit_preserves_a_retryable_trial() -
         }
         let before = c.change_seq()?;
         let state = if consumed { "consumed" } else { "sealed" };
-        // Three setup checks, one algorithm group, four arms, pre-write
+        // Three setup checks, four arms including B, one algorithm group, pre-write
         // and pre-commit. The last cancellation comes after both INSERTs
         // (if the baseline is new) and the change_seq increment.
         let checkpoints = 10;

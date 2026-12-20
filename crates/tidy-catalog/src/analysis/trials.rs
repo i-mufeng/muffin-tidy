@@ -543,12 +543,7 @@ impl Catalog {
         let trial = read_trial(&tx, key, &Events::collect(&tx, &[])?)?;
         ensure!(trial.split == "dev", "仅开发事件可查看报告，测试集尚未解封");
         if trial.state == "consumed" {
-            let summary: String = tx.query_row(
-                "SELECT summary FROM ai_history WHERE report_id=? AND protocol=?",
-                params![key, PROTOCOL],
-                |r| r.get(0),
-            )?;
-            return Ok(serde_json::from_str(&summary)?);
+            return Ok(serde_json::from_str(&baseline_summary(&tx, key)?)?);
         }
         ensure!(
             trial.state == "sealed",
@@ -588,6 +583,14 @@ fn references(conn: &Connection, trial: &Trial) -> Result<Vec<ReferenceGroup>> {
         });
     }
     Ok(refs)
+}
+
+fn baseline_summary(conn: &Connection, key: &str) -> Result<String> {
+    Ok(conn.query_row(
+        "SELECT summary FROM ai_history WHERE report_id=? AND protocol=?",
+        params![key, PROTOCOL],
+        |r| r.get(0),
+    )?)
 }
 
 fn freeze_baseline(tx: &Connection, key: &str, report: &Metrics) -> Result<()> {
@@ -726,6 +729,18 @@ impl Catalog {
         let (state, weights) = ranking::model(&tx, &profile)?;
         let original = comparison_views(&tx, &t, None)?;
         live()?;
+        let refs = references(&tx, &t)?;
+        let baseline = evaluation::evaluate(&refs, &shortlist::predictions(&original))?;
+        live()?;
+        if t.state == "consumed" {
+            // CPU frames can be cleared and rebuilt independently of the
+            // immutable report. Compare the complete stored representation,
+            // avoiding a floating-point round trip for event means.
+            ensure!(
+                baseline_summary(&tx, key)? == serde_json::to_string(&baseline)?,
+                "当前规则基线与封存报告不一致，请先补齐原试验的 CPU 分析后重试"
+            );
+        }
         let current = if weights.is_some() {
             comparison_views(&tx, &t, weights)?
         } else {
@@ -764,7 +779,6 @@ impl Catalog {
             semantic_groups > 0,
             "没有语义特征完整且已评分成员超过四张的算法组，尚未冻结对照"
         );
-        let refs = references(&tx, &t)?;
         let mut metrics = |views: &[shortlist::CandidateGroup]| {
             live()?;
             evaluation::evaluate(&refs, &shortlist::predictions(views))
@@ -776,7 +790,7 @@ impl Catalog {
             contracts: contracts.into_iter().collect(),
             semantic_groups,
             fallback_groups,
-            baseline: metrics(&original)?,
+            baseline,
             current: metrics(&current)?,
             quality_pool: metrics(&quality)?,
             explore_last: metrics(&explore)?,
