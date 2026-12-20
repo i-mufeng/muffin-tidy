@@ -1,8 +1,11 @@
 use crate::config::{FiltersConfig, LivePhotoConfig};
 use crate::media::{MediaFile, MediaType, format, livephoto, metadata};
 use anyhow::Result;
-use std::collections::HashMap;
 use std::path::Path;
+use tidy_core::{
+    MemberRole, Observation,
+    pairing::{self, Decision, Options},
+};
 use tracing::{debug, info, warn};
 use walkdir::WalkDir;
 
@@ -178,92 +181,37 @@ pub fn scan(
 }
 
 pub fn pair_live_photos(files: &mut [MediaFile], cfg: &LivePhotoConfig) {
-    if !cfg.enabled {
+    if !cfg.enabled || (!cfg.match_by_content_id && !cfg.match_by_filename) {
         return;
     }
-    let mut by_id = HashMap::<String, Vec<usize>>::new();
-    if cfg.match_by_content_id {
-        for (i, f) in files.iter().enumerate() {
-            if let Some(id) = &f.content_id {
-                by_id.entry(id.clone()).or_default().push(i);
-            }
+    let observations: Vec<_> = files
+        .iter()
+        .map(|file| Observation {
+            path: &file.source_path,
+            media_type: file.media_type.clone(),
+            content_id: file.content_id.as_deref(),
+            make: None,
+            duration: None,
+        })
+        .collect();
+    let plan = pairing::pair(
+        &observations,
+        Options::cli(cfg.match_by_content_id, cfg.match_by_filename),
+        livephoto::valid_companion,
+        || false,
+        |_| {},
+    )
+    .expect("the CLI has no cancellation callback");
+    for (image, member) in plan.members.iter().enumerate() {
+        if member.role != MemberRole::Still {
+            continue;
         }
-        for indices in by_id.values() {
-            pair_candidates(files, indices);
-        }
-    }
-    if cfg.match_by_filename {
-        let mut by_name = HashMap::<_, Vec<usize>>::new();
-        for (i, f) in files.iter().enumerate() {
-            if f.media_type == MediaType::Lpo {
-                continue;
-            }
-            if f.media_type == MediaType::Vdo
-                && !f
-                    .source_path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("mov"))
-            {
-                continue;
-            }
-            if let (Some(parent), Some(stem)) = (f.source_path.parent(), f.source_path.file_stem())
-            {
-                by_name
-                    .entry((parent.to_path_buf(), stem.to_ascii_lowercase()))
-                    .or_default()
-                    .push(i);
-            }
-        }
-        for indices in by_name.values() {
-            // Multiple external copies of a pair can share an asset identifier.
-            // Accept a unique local pair only if both share the same ID or no ID is ambiguous.
-            let [a, b] = indices.as_slice() else {
-                continue;
-            };
-            if files[*a].content_id != files[*b].content_id
-                && indices
-                    .iter()
-                    .filter_map(|&i| files[i].content_id.as_ref())
-                    .any(|id| by_id.get(id).is_some_and(|c| c.len() > 1))
-            {
-                continue;
-            }
-            pair_candidates(files, indices);
+        if let Decision::Paired { partner: video, .. } = member.decision {
+            files[image].live_pair = Some(files[video].source_path.clone());
+            files[video].live_pair = Some(files[image].source_path.clone());
+            files[image].media_type = MediaType::Lpo;
+            files[video].media_type = MediaType::Lpo;
+            debug!(image=%files[image].source_path.display(),video=%files[video].source_path.display(),"LivePhoto 配对成功");
         }
     }
-}
-
-fn pair_candidates(files: &mut [MediaFile], indices: &[usize]) {
-    let [a, b] = indices else { return };
-    let (img, vid) = match (&files[*a].media_type, &files[*b].media_type) {
-        (MediaType::Img, MediaType::Vdo) => (*a, *b),
-        (MediaType::Vdo, MediaType::Img) => (*b, *a),
-        _ => return,
-    };
-    if matches!((&files[img].content_id,&files[vid].content_id),(Some(a),Some(b)) if a!=b) {
-        return;
-    }
-    let exact = files[img].content_id.is_some() && files[img].content_id == files[vid].content_id;
-    if !exact
-        && !files[img]
-            .source_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| {
-                matches!(
-                    e.to_ascii_lowercase().as_str(),
-                    "jpg" | "jpe" | "jpeg" | "heic" | "heif"
-                )
-            })
-    {
-        return;
-    }
-    if !livephoto::valid_companion(&files[vid].source_path, exact) {
-        return;
-    }
-    files[img].live_pair = Some(files[vid].source_path.clone());
-    files[vid].live_pair = Some(files[img].source_path.clone());
-    files[img].media_type = MediaType::Lpo;
-    files[vid].media_type = MediaType::Lpo;
-    debug!(image=%files[img].source_path.display(),video=%files[vid].source_path.display(),"LivePhoto 配对成功");
 }

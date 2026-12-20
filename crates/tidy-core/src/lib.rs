@@ -72,6 +72,7 @@ pub enum TimeSource {
 
 pub mod format;
 pub mod motion;
+pub mod pairing;
 pub mod time;
 pub use time::TimeEvidence;
 
