@@ -11,6 +11,9 @@ use std::collections::{HashMap, HashSet};
 mod remote;
 const BATCH: usize = 48;
 const MAX_RETRY: u64 = 3;
+// Metadata extraction and Live Photo linking are async. Only extend the
+// read-only polling budget, never the write retry budget.
+const MAX_MOTION_POLLS: u64 = 7;
 const LEASE: i64 = 1800;
 
 struct Known {
@@ -22,6 +25,7 @@ struct Work<'a> {
     c: &'a Candidate,
     step: String,
     known: Vec<Known>,
+    motion_id: Option<String>,
     fence: i64,
     retries: u64,
 }
@@ -30,14 +34,26 @@ pub(super) enum Outcome {
     Upload,
     Uploaded(usize, Uploaded),
     VideoReady,
-    Album,
+    Album(Option<String>),
     Added,
-    Verified,
+    Verified(Option<String>),
     Review(&'static str),
+    // An upload claim exists but no write was attempted. Unlike a lost
+    // response this must not block a subsequent, freshly confirmed plan.
+    NotSent(&'static str),
+    // A cancellation interrupted a read-only check before disclosure.
+    Deferred,
     Retry(&'static str, u64),
     Reconcile(&'static str),
 }
 impl Outcome {
+    fn before_upload(self) -> Self {
+        match self {
+            Self::Review(why) => Self::NotSent(why),
+            other => other,
+        }
+    }
+
     fn failure(error: Failure, write: bool) -> Self {
         match error {
             Failure::RetryAfter(seconds) => Self::Retry("服务端要求稍后重试", seconds),
@@ -123,6 +139,7 @@ fn pending<'a>(db: &Connection, r: &'a Report) -> Result<Vec<Work<'a>>> {
             c,
             step: status.state.clone(),
             known,
+            motion_id: status.motion_id.clone(),
             fence: fence + 1,
             retries,
         });
@@ -199,7 +216,10 @@ fn finish(tx: &Connection, p: &Preview, w: &Work, mut outcome: Outcome) -> Resul
     {
         outcome = Outcome::Review("实况写入回执缺失，不自动重发");
     }
-    if matches!(outcome, Outcome::Retry(..)) {
+    if matches!(
+        outcome,
+        Outcome::Retry(..) | Outcome::NotSent(_) | Outcome::Deferred
+    ) {
         if let Some(n) = upload_index(&w.step) {
             tx.execute(
                 "UPDATE publish_members SET created=NULL WHERE item_id=? AND ordinal=?",
@@ -209,7 +229,10 @@ fn finish(tx: &Connection, p: &Preview, w: &Work, mut outcome: Outcome) -> Resul
     }
     let state = match outcome {
         Outcome::Checked(ids) => {
-            for (n, id) in ids.iter().enumerate() {
+            if let Some(extracted) = ids.get(w.c.parts.len()) {
+                ledger::record_extracted(tx, p, w.c, extracted)?;
+            }
+            for (n, id) in ids.iter().take(w.c.parts.len()).enumerate() {
                 link(tx, w, n, id, false)?;
             }
             "verify"
@@ -233,16 +256,26 @@ fn finish(tx: &Connection, p: &Preview, w: &Work, mut outcome: Outcome) -> Resul
             }
         }
         Outcome::VideoReady => "upload",
-        Outcome::Album => {
+        Outcome::Album(extracted) => {
+            if let Some(id) = extracted {
+                ledger::record_extracted(tx, p, w.c, &id)?;
+            }
             remember(tx, p, w)?;
             "album"
         }
         Outcome::Added => "postcheck",
-        Outcome::Verified => {
+        Outcome::Verified(extracted) => {
+            if let Some(id) = extracted {
+                ledger::record_extracted(tx, p, w.c, &id)?;
+            }
             remember(tx, p, w)?;
             "verified"
         }
-        Outcome::Review(why) => {
+        Outcome::Deferred => {
+            retries = w.retries;
+            &w.step
+        }
+        Outcome::Review(why) | Outcome::NotSent(why) => {
             reason = Some(why);
             "needs_review"
         }
@@ -251,7 +284,16 @@ fn finish(tx: &Connection, p: &Preview, w: &Work, mut outcome: Outcome) -> Resul
             "reconciling"
         }
         Outcome::Retry(why, delay) => {
-            if w.retries >= MAX_RETRY {
+            let max = if matches!(w.c.kind, Some(Kind::Live | Kind::Embedded | Kind::Huawei))
+                && matches!(
+                    w.step.as_str(),
+                    "video_check" | "verify" | "postcheck" | "reconciling"
+                ) {
+                MAX_MOTION_POLLS
+            } else {
+                MAX_RETRY
+            };
+            if w.retries >= max {
                 reason = Some("多次核对未能确认结果，请人工处理");
                 "needs_review"
             } else {
@@ -313,6 +355,25 @@ fn independent_upload(db: &Connection, p: &Preview, w: &Work) -> Result<bool> {
         if db.prepare("SELECT 1 FROM publish_members m JOIN publish_items i USING(item_id) JOIN publish_plans p USING(plan_id)
              WHERE p.binding_rev=? AND i.item_id!=? AND m.file_id=? AND (m.remote_id IS NOT NULL OR m.created=-1)")?
              .exists(params![p.binding_rev,w.c.item_id,part.file_id])?{return Ok(false)}
+        if matches!(part.role.as_str(), "embedded" | "motion" | "video")
+            && db
+                .prepare(
+                    "SELECT 1 FROM publish_members m JOIN publish_items i USING(item_id)
+                 JOIN publish_plans p USING(plan_id) JOIN files f USING(file_id)
+                 WHERE p.binding_rev=?1 AND i.item_id!=?2 AND m.file_id!=?3
+                 AND (m.remote_id IS NOT NULL OR m.created=-1)
+                 AND (json_extract(m.part,'$.embedded_motion_sha256') IN (?4,?5) OR f.sha256=?5)",
+                )?
+                .exists(params![
+                    p.binding_rev,
+                    w.c.item_id,
+                    part.file_id,
+                    part.sha256,
+                    part.embedded_motion_sha256
+                ])?
+        {
+            return Ok(false);
+        }
     }
     Ok(true)
 }
@@ -379,7 +440,7 @@ impl Catalog {
                 return self.cancel_publication(&id(), plan_id, stop.item());
             }
             let why = if validate(&self.conn, p, w.c, true).is_err()
-                || media::recheck(self, w.c).is_err()
+                || media::recheck(self, w.c, &b.probe.compatibility).is_err()
             {
                 Some("授权失效或原件已变化")
             } else if !independent_upload(&self.conn, p, &w)? {
@@ -465,12 +526,15 @@ impl Catalog {
             return self.cancel_publication(&id(), plan_id, stop.item());
         }
         tx.commit()?;
-        let cancelled = || match signal() {
-            None => false,
-            Some(Revocation::Plan) => true,
-            // A claimed bulk disclosure is a single in-flight request. Do
-            // not invalidate unrelated rows on an item-only cancellation.
-            Some(Revocation::Item(key)) => ready.len() == 1 && ready[0].c.item_id == key,
+        let observed = std::cell::OnceCell::new();
+        let cancelled = || {
+            if let Some(stop) = signal() {
+                let _ = observed.set(stop);
+            }
+            observed.get().is_some_and(|stop| {
+                stop.item()
+                    .is_none_or(|key| ready.iter().any(|w| w.c.item_id == key))
+            })
         };
         let outcomes = remote::execute(&ready, t, stage, p, &b, &cancelled);
         self.check_roots()?;
@@ -479,7 +543,7 @@ impl Catalog {
         for (w, res) in ready.iter().zip(outcomes) {
             finish(&tx, p, w, res)?;
         }
-        if let Some(stop) = signal() {
+        if let Some(stop) = observed.into_inner().or_else(signal) {
             tx.execute("UPDATE publish_items SET revoked=1,reason='已撤销授权' WHERE plan_id=?1 AND (?2 IS NULL OR item_id=?2) AND state NOT IN ('verified','blocked')",params![plan_id,stop.item()])?;
         }
         bump(&tx)?;

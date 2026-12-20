@@ -133,8 +133,12 @@ pub(super) fn load(db: &Connection, plan_id: &str) -> Result<Report> {
         plan.plan_id == plan_id && plan.digest == hash && seal(&plan)? == hash,
         "发布清单不一致"
     );
-    let mut stmt=db.prepare("SELECT i.item_id,i.asset_id,i.state,i.revoked,i.reason,m.remote_id,i.checked_at,i.next_run FROM publish_items i LEFT JOIN publish_members m ON m.item_id=i.item_id AND m.ordinal=0 WHERE i.plan_id=? ORDER BY i.rowid")?;
-    let items = stmt
+    let mut stmt = db.prepare(
+        "SELECT i.item_id,i.asset_id,i.state,i.revoked,i.reason,m.remote_id,i.checked_at,i.next_run,v.remote_id
+         FROM publish_items i LEFT JOIN publish_members m ON m.item_id=i.item_id AND m.ordinal=0
+         LEFT JOIN publish_members v ON v.item_id=i.item_id AND v.ordinal=1 WHERE i.plan_id=? ORDER BY i.rowid",
+    )?;
+    let mut items = stmt
         .query_map([plan_id], |r| {
             let mut status = Status {
                 item_id: r.get(0)?,
@@ -143,6 +147,7 @@ pub(super) fn load(db: &Connection, plan_id: &str) -> Result<Report> {
                 revoked: r.get(3)?,
                 reason: r.get(4)?,
                 remote_id: r.get(5)?,
+                motion_id: r.get(8)?,
                 checked_at: r.get(6)?,
                 next_run: r.get(7)?,
             };
@@ -165,11 +170,35 @@ pub(super) fn load(db: &Connection, plan_id: &str) -> Result<Report> {
                 .all(|(i, c)| i.item_id == c.item_id && i.asset_id == c.revision.asset_id),
         "条目不一致"
     );
+    for (status, candidate) in items.iter_mut().zip(&plan.items) {
+        if candidate.kind == Some(Kind::Embedded) {
+            status.motion_id = receipt(db, "embedded_motion", &status.item_id, &plan.digest)?;
+        }
+    }
     Ok(Report {
         plan,
         confirmed,
         items,
     })
+}
+
+// An extracted clip is a server-side derivative. It has no independent local
+// file_id, so store its immutable receipt separately from publish_members.
+pub(super) fn record_extracted(
+    tx: &Connection,
+    p: &Preview,
+    c: &Candidate,
+    motion_id: &str,
+) -> Result<()> {
+    ensure!(
+        c.kind == Some(Kind::Embedded) && !motion_id.is_empty(),
+        "内嵌视频回执无效"
+    );
+    if let Some(old) = receipt::<String>(tx, "embedded_motion", &c.item_id, &p.digest)? {
+        ensure!(old == motion_id, "内嵌视频回执冲突");
+        return Ok(());
+    }
+    save_receipt(tx, "embedded_motion", &c.item_id, &p.digest, &motion_id)
 }
 
 pub(super) fn validate(db: &Connection, p: &Preview, c: &Candidate, committed: bool) -> Result<()> {
@@ -305,6 +334,31 @@ impl Catalog {
                 raw,
             ));
         }
+        // Two different JPEGs may contain the same clip. Neither may be
+        // allowed to claim the only matching server video for this plan.
+        let mut clips = HashSet::new();
+        let mut repeated = HashSet::new();
+        for item in &items {
+            if let Some(hash) = item
+                .parts
+                .first()
+                .and_then(|p| p.embedded_motion_sha256.as_ref())
+            {
+                if !clips.insert(hash.clone()) {
+                    repeated.insert(hash.clone());
+                }
+            }
+        }
+        for item in &mut items {
+            if item
+                .parts
+                .first()
+                .and_then(|p| p.embedded_motion_sha256.as_ref())
+                .is_some_and(|hash| repeated.contains(hash))
+            {
+                item.blocked = Some("所选照片内嵌同一视频，需分别核对".into());
+            }
+        }
         let mut result = Preview {
             plan_id: id(),
             digest: String::new(),
@@ -363,9 +417,10 @@ impl Catalog {
             p.items.iter().all(|c| c.blocked.is_none()),
             "包含阻止项，请明确移除后重新预览"
         );
+        let target = binding(&self.conn, &p.binding_rev)?;
         for c in &p.items {
             validate(&self.conn, p, c, false)?;
-            super::media::recheck(self, c)?;
+            super::media::recheck(self, c, &target.probe.compatibility)?;
         }
         let tx = self.conn.transaction()?;
         for c in &p.items {

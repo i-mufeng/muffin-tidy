@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 tidy-core = { path = "../tidy-core" }
 anyhow = "1"
+aho-corasick = "1"
 chrono = {version="0.4.44",features=["serde"]}
 dunce = "1"
 fs2 = "0.4.3"

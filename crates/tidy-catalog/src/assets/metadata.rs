@@ -46,11 +46,16 @@ impl Seek for Bounded {
     }
 }
 
-fn image(path: &Path, meta: &mut Metadata) -> Option<TimeEvidence> {
-    if let Ok(mut file) = File::open(path) {
-        (meta.embedded, meta.content_id) = read_xmp_data(&mut file, POLICY).unwrap_or_default();
-    }
-    let input = MediaSource::seekable(Bounded(File::open(path).ok()?, 8 * 1024 * 1024)).ok()?;
+pub(crate) fn image_identifier(file: &File) -> Option<String> {
+    let mut meta = Metadata::default();
+    image(file.try_clone().ok()?, &mut meta, true);
+    meta.content_id
+}
+
+fn image(mut file: File, meta: &mut Metadata, unique: bool) -> Option<TimeEvidence> {
+    (meta.embedded, meta.content_id) = read_xmp_data(&mut file, POLICY).unwrap_or_default();
+    file.rewind().ok()?;
+    let input = MediaSource::seekable(Bounded(file, 8 * 1024 * 1024)).ok()?;
     if !input.has_exif() {
         return None;
     }
@@ -60,15 +65,21 @@ fn image(path: &Path, meta: &mut Metadata) -> Option<TimeEvidence> {
         let Some(value) = tag.get_value() else {
             continue;
         };
-        if meta.content_id.is_none() {
+        if unique || meta.content_id.is_none() {
             let id = match (tag.tag_code(), value) {
                 (0x927c, EntryValue::Undefined(note)) => apple_identifier(note),
                 (0x9999, v) => v.as_str().map(str::trim),
                 _ => None,
             };
-            meta.content_id = id
-                .filter(|id| !id.is_empty() && id.len() <= 256)
-                .map(str::to_owned);
+            if let Some(id) = id.filter(|id| !id.is_empty() && id.len() <= 256) {
+                if unique && meta.content_id.is_some() {
+                    // Keep historical import policy, but never rewrite a file
+                    // with multiple independent sources of pairing metadata.
+                    meta.content_id = None;
+                    return None;
+                }
+                meta.content_id = Some(id.to_owned());
+            }
         }
         let original = match tag.tag() {
             Some(ExifTag::DateTimeOriginal) => true,
@@ -90,7 +101,9 @@ fn image(path: &Path, meta: &mut Metadata) -> Option<TimeEvidence> {
 pub(super) fn read(path: &Path, kind: &str) -> Metadata {
     let mut meta = Metadata::default();
     let date = match kind {
-        "photo" | "raw" => image(path, &mut meta),
+        "photo" | "raw" => File::open(path)
+            .ok()
+            .and_then(|file| image(file, &mut meta, false)),
         "video" => {
             meta.content_id = quicktime_identifier(path);
             meta.duration = video_duration(path);

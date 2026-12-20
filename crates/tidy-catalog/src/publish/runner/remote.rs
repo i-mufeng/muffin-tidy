@@ -21,23 +21,71 @@ fn eligible(t: &mut dyn Transport, w: &Work) -> bool {
             .is_some_and(|k| t.dynamic_clear(k, &w.c.parts) == Ok(true))
 }
 
+fn checks(w: &Work) -> Vec<Check> {
+    let mut request: Vec<_> =
+        w.c.parts
+            .iter()
+            .map(|part| Check {
+                file_id: part.file_id.clone(),
+                sha1: part.sha1.clone(),
+            })
+            .collect();
+    let still = &w.c.parts[0];
+    if let Some(sha1) = &still.embedded_motion_sha1 {
+        // A lookup key only, never an independently uploaded file.
+        request.push(Check {
+            file_id: format!("{}:motion", still.file_id),
+            sha1: sha1.clone(),
+        });
+    }
+    request
+}
+
 fn pair_match(w: &Work, results: &HashMap<String, Match>) -> Outcome {
+    for part in &w.c.parts {
+        if part.original_sha1.is_some()
+            && !matches!(
+                results.get(&format!("{}:original", part.file_id)),
+                Some(Match::New)
+            )
+        {
+            return Outcome::Review("原始动态成员已存在或无法确认，未关联发布副本");
+        }
+    }
+    let parts = checks(w);
     let mut ids = Vec::new();
-    for (part, k) in w.c.parts.iter().zip(&w.known) {
+    for (n, part) in parts.iter().enumerate() {
+        let known = w.known.get(n);
+        let expected = known.and_then(|k| k.mapping.as_ref());
+        let pinned = if n == 1 {
+            w.motion_id.as_ref()
+        } else {
+            w.known[0].remote.as_ref()
+        };
         match results.get(&part.file_id) {
             Some(Match::Existing(id))
                 if !id.is_empty()
-                    && k.mapping.as_ref().is_none_or(|r| r == id)
+                    && expected.is_none_or(|r| r == id)
+                    && pinned.is_none_or(|r| r == id)
                     && !ids.contains(id) =>
             {
                 ids.push(id.clone())
             }
-            Some(Match::New) if k.mapping.is_none() => {}
+            Some(Match::New) if expected.is_none() && pinned.is_none() => {}
             Some(Match::Trashed) => return Outcome::Review("已在回收站，未自动恢复"),
             _ => return Outcome::Review("查重回执缺失、拒绝或既有映射已变化"),
         }
     }
-    if ids.len() == w.c.parts.len() {
+    if upload_index(&w.step).is_some() {
+        // A stale 'new' result could let an embedded upload hide a clip
+        // created by another client. The only acceptable hit at this point
+        // is our own newly created, separately verified motion member.
+        if ids.len() == usize::from(w.motion_id.is_some()) {
+            Outcome::Upload
+        } else {
+            Outcome::Review("上传前查重结果已变化，未继续关联")
+        }
+    } else if ids.len() == parts.len() {
         Outcome::Checked(ids)
     } else if w.step == "reconciling" {
         Outcome::Retry("上传结果尚未可见，仅进行查询", 1)
@@ -60,23 +108,32 @@ fn check(
     for w in work {
         if !cancel() && t.endpoint() == &b.endpoint && eligible(t, w) {
             enabled.insert(w.c.item_id.as_str());
+            request.extend(checks(w));
             for part in &w.c.parts {
-                request.push(Check {
-                    file_id: part.file_id.clone(),
-                    sha1: part.sha1.clone(),
-                });
+                if let Some(sha1) = &part.original_sha1 {
+                    request.push(Check {
+                        file_id: format!("{}:original", part.file_id),
+                        sha1: sha1.clone(),
+                    });
+                }
             }
         }
     }
-    if request.is_empty()
-        || t.endpoint() != &b.endpoint
-        || p.expires_at <= now()
-        || cancel()
-        || (work.iter().any(dynamic) && (!current(t, b, p) || cancel() || p.expires_at <= now()))
-    {
+    let permitted = !request.is_empty()
+        && t.endpoint() == &b.endpoint
+        && p.expires_at > now()
+        && !cancel()
+        && (!work.iter().any(dynamic) || current(t, b, p));
+    // The second probe can take time. Do not dispatch the already built
+    // checksums if any member was withdrawn during it. Unaffected siblings
+    // return to the queue and build a fresh batch on the next advance.
+    if cancel() {
+        return work.iter().map(|_| Outcome::Deferred).collect();
+    }
+    if !permitted || p.expires_at <= now() {
         return work
             .iter()
-            .map(|_| Outcome::Review("已取消或动态兼容性未确认"))
+            .map(|_| Outcome::Review("授权失效或动态兼容性未确认"))
             .collect();
     }
     let results = match t.check(&request) {
@@ -124,6 +181,7 @@ fn video_check(w: &Work, t: &mut dyn Transport, p: &Preview) -> Outcome {
         Err(e) => return Outcome::failure(e, false),
     };
     if !privacy(&a, id, p)
+        || !a.video
         || !a.album_ids.is_empty()
         || !a.standalone
         || a.live_video_id.is_some()
@@ -151,20 +209,27 @@ fn asset_proof(
         Ok(a) => a,
         Err(e) => return Outcome::failure(e, false),
     };
-    if !privacy(&a, id, p) || !a.standalone || a.sha1 != w.c.parts[0].sha1 {
+    if !privacy(&a, id, p)
+        || !a.standalone
+        || a.sha1 != w.c.parts[0].sha1
+        || a.video != (w.c.kind == Some(Kind::Video))
+    {
         return Outcome::Review("主资产身份、可见性或内容不符");
     }
     if !a.metadata_complete {
         return Outcome::Retry("等待元数据处理完成", 1);
     }
+    let mut extracted = None;
     if dynamic(w) {
         let Some(video_id) = a.live_video_id else {
             return Outcome::Retry("配对待确认", 1);
         };
-        if video_id == *id
-            || w.known
-                .get(1)
-                .is_some_and(|v| v.remote.as_ref() != Some(&video_id))
+        if video_id.is_empty()
+            || video_id == *id
+            || w.motion_id
+                .as_ref()
+                .is_some_and(|pinned| pinned != &video_id)
+            || (w.c.kind != Some(Kind::Embedded) && w.motion_id.is_none())
         {
             return Outcome::Review("配对成员与预期不符");
         }
@@ -175,13 +240,25 @@ fn asset_proof(
             Ok(v) => v,
             Err(e) => return Outcome::failure(e, false),
         };
+        let expected =
+            w.c.parts
+                .get(1)
+                .map(|part| &part.sha1)
+                .or(w.c.parts[0].embedded_motion_sha1.as_ref());
         if !privacy(&video, &video_id, p)
+            || !video.video
             || video.standalone
             || !video.album_ids.is_empty()
-            || !video.metadata_complete
-            || w.c.parts.get(1).is_some_and(|part| part.sha1 != video.sha1)
+            || video.live_video_id.is_some()
+            || expected != Some(&video.sha1)
         {
             return Outcome::Review("配对视频关系或可见性无法确认");
+        }
+        if !video.metadata_complete {
+            return Outcome::Retry("等待配对视频元数据处理", 1);
+        }
+        if w.c.kind == Some(Kind::Embedded) {
+            extracted = Some(video_id);
         }
     } else if a.live_video_id.is_some() {
         return Outcome::Review("检测到未授权的动态关系");
@@ -196,7 +273,7 @@ fn asset_proof(
         return Outcome::Review("账号、权限或授权已变化");
     }
     if a.album_ids.contains(&p.album.id) {
-        return Outcome::Verified;
+        return Outcome::Verified(extracted);
     }
     match w.step.as_str() {
         "album" => match t.add_to_album(&p.album.id, id) {
@@ -204,7 +281,7 @@ fn asset_proof(
             Err(e) => Outcome::failure(e, true),
         },
         "postcheck" | "reconciling" => Outcome::Retry("入册尚未核实，仅进行查询", 1),
-        _ => Outcome::Album,
+        _ => Outcome::Album(extracted),
     }
 }
 
@@ -220,19 +297,31 @@ pub(super) fn execute(
     if w.step == "queued" || w.step == "reconciling" && w.known[0].remote.is_none() {
         return check(work, t, b, p, cancel);
     }
-    if cancel() || t.endpoint() != &b.endpoint || p.expires_at <= now() {
-        return vec![Outcome::Review("已中断或授权失效")];
+    if cancel() {
+        return vec![Outcome::Deferred];
+    }
+    if t.endpoint() != &b.endpoint || p.expires_at <= now() {
+        return vec![Outcome::NotSent("已中断或授权失效")];
     }
     let result = match w.step.as_str() {
         "motion" | "upload" => {
             let Some(data) = stage else {
-                return vec![Outcome::Review("上传暂存缺失")];
+                return vec![Outcome::NotSent("上传暂存缺失")];
             };
             let n = upload_index(&w.step).unwrap();
+            if dynamic(w) {
+                let result = check(work, t, b, p, cancel);
+                if !matches!(result.as_slice(), [Outcome::Upload]) {
+                    return result.into_iter().map(Outcome::before_upload).collect();
+                }
+                if cancel() || t.endpoint() != &b.endpoint || p.expires_at <= now() {
+                    return vec![Outcome::NotSent("已中断或授权失效")];
+                }
+            }
             let video = if n == 0 && w.known.len() == 2 {
                 let proof = video_check(w, t, p);
                 if !matches!(proof, Outcome::VideoReady) {
-                    return vec![proof];
+                    return vec![proof.before_upload()];
                 }
                 w.known[1].remote.as_deref()
             } else {
@@ -244,7 +333,7 @@ pub(super) fn execute(
                 || t.endpoint() != &b.endpoint
                 || p.expires_at <= now()
             {
-                Outcome::Review("动态安全性或授权需重新核对")
+                Outcome::NotSent("动态成员冲突或授权需重新核对")
             } else {
                 match t.upload(Upload {
                     part: &w.c.parts[n],

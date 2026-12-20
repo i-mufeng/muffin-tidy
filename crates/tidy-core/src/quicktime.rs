@@ -1,6 +1,7 @@
 //! Bounded QuickTime metadata reader shared by the CLI and the managed catalog.
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::Path;
 
 // nom-exif 2.x reads mvhd as version 0 only. Read the versioned fields
@@ -12,7 +13,7 @@ struct MovieHeader {
     duration: u64,
 }
 
-fn movie_header(file: &mut File, moov: std::ops::Range<u64>) -> Option<MovieHeader> {
+fn movie_header(file: &mut (impl Read + Seek), moov: Range<u64>) -> Option<MovieHeader> {
     let bounds = find_atom(file, moov, b"mvhd")?;
     let mut data = [0; 32];
     if bounds.end - bounds.start < data.len() as u64 {
@@ -72,7 +73,7 @@ pub fn observed_time(path: &Path, policy: crate::Policy) -> Option<crate::TimeEv
     TimeEvidence::movie_header(policy, header.version, header.created)
 }
 
-fn video_track(file: &mut File, trak: std::ops::Range<u64>) -> Option<()> {
+fn video_track(file: &mut (impl Read + Seek), trak: Range<u64>) -> Option<()> {
     let media = find_atom(file, trak.clone(), b"mdia")?;
     let handler = find_atom(file, media, b"hdlr")?;
     if handler.end - handler.start < 12 {
@@ -105,75 +106,129 @@ fn video_track(file: &mut File, trak: std::ops::Range<u64>) -> Option<()> {
     (width > 0 && height > 0).then_some(())
 }
 
-pub fn valid_companion(path: &Path, exact: bool) -> bool {
-    fn inspect(path: &Path, exact: bool) -> Option<()> {
-        let mut file = File::open(path).ok()?;
-        let end = file.metadata().ok()?.len();
-        if find_atom(&mut file, 0..end, b"mdat")?.is_empty() {
-            return None;
-        }
-        let mut moov = find_atom(&mut file, 0..end, b"moov")?;
-        let header = movie_header(&mut file, moov.clone())?;
-        if header.scale == 0
-            || matches!(header.duration, 0 | u64::MAX)
-            || (!exact && header.duration > u64::from(header.scale) * 5)
-        {
-            return None;
-        }
-        // QuickTime movies may have audio or timed metadata tracks before the video.
-        for _ in 0..128 {
-            let track = find_atom(&mut file, moov.clone(), b"trak")?;
-            moov.start = track.end;
-            if video_track(&mut file, track).is_some() {
-                return Some(());
-            }
-        }
-        None
+fn valid_movie(file: &mut (impl Read + Seek), mut moov: Range<u64>, exact: bool) -> Option<()> {
+    let header = movie_header(file, moov.clone())?;
+    if header.scale == 0
+        || matches!(header.duration, 0 | u64::MAX)
+        || (!exact && header.duration > u64::from(header.scale) * 5)
+    {
+        return None;
     }
-    inspect(path, exact).is_some()
+    // QuickTime movies may have audio or timed metadata tracks before the video.
+    for _ in 0..128 {
+        let track = find_atom(file, moov.clone(), b"trak")?;
+        moov.start = track.end;
+        if video_track(file, track).is_some() {
+            return Some(());
+        }
+    }
+    None
 }
 
-// Only inspect bounded QuickTime metadata. Seek over mdat without reading movie bytes.
+pub fn valid_companion(path: &Path, exact: bool) -> bool {
+    File::open(path).is_ok_and(|mut file| valid_movie_in(&mut file, exact))
+}
+
+/// Inspect the already opened movie rather than reopening its path.
+pub fn valid_movie_in(file: &mut (impl Read + Seek), exact: bool) -> bool {
+    fn inspect(file: &mut (impl Read + Seek), exact: bool) -> Option<()> {
+        let end = file.seek(SeekFrom::End(0)).ok()?;
+        if find_atom(file, 0..end, b"mdat")?.is_empty() {
+            return None;
+        }
+        let moov = find_atom(file, 0..end, b"moov")?;
+        valid_movie(file, moov, exact)
+    }
+    inspect(file, exact).is_some()
+}
+
+// Seek over the payload. A zero size extends only to the enclosing bounds.
+pub(crate) fn next_atom(
+    file: &mut (impl Read + Seek),
+    bounds: &mut Range<u64>,
+) -> Option<([u8; 4], Range<u64>)> {
+    let start = bounds.start;
+    let remaining = bounds.end.checked_sub(start)?;
+    if remaining < 8 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header).ok()?;
+    let short = u32::from_be_bytes(header[..4].try_into().ok()?) as u64;
+    let (size, prefix) = match short {
+        0 => (remaining, 8),
+        1 if remaining >= 16 => {
+            let mut large = [0; 8];
+            file.read_exact(&mut large).ok()?;
+            (u64::from_be_bytes(large), 16)
+        }
+        n => (n, 8),
+    };
+    if size > remaining || size < prefix {
+        return None;
+    }
+    bounds.start = start + size;
+    Some((header[4..].try_into().ok()?, start + prefix..bounds.start))
+}
+
 fn find_atom(
-    file: &mut File,
-    bounds: std::ops::Range<u64>,
+    file: &mut (impl Read + Seek),
+    mut bounds: Range<u64>,
     kind: &[u8; 4],
-) -> Option<std::ops::Range<u64>> {
-    let mut start = bounds.start;
+) -> Option<Range<u64>> {
     for _ in 0..4096 {
-        if bounds.end.checked_sub(start)? < 8 {
-            return None;
+        let (name, body) = next_atom(file, &mut bounds)?;
+        if name == *kind {
+            return Some(body);
         }
-        file.seek(SeekFrom::Start(start)).ok()?;
-        let mut header = [0u8; 8];
-        file.read_exact(&mut header).ok()?;
-        let short = u32::from_be_bytes(header[..4].try_into().ok()?) as u64;
-        let (size, prefix) = match short {
-            0 => (bounds.end - start, 8),
-            1 if bounds.end - start >= 16 => {
-                let mut large = [0; 8];
-                file.read_exact(&mut large).ok()?;
-                (u64::from_be_bytes(large), 16)
-            }
-            n => (n, 8),
-        };
-        let end = start.checked_add(size)?;
-        if end > bounds.end || size < prefix {
-            return None;
+    }
+    None
+}
+
+// Unlike an external movie, an embedded payload must occupy the entire declared
+// range. Reject duplicate files, trailing garbage, and other ISO BMFF formats.
+pub(crate) fn embedded_mp4(file: &mut (impl Read + Seek), mut bounds: Range<u64>) -> Option<()> {
+    let (name, ftyp) = next_atom(file, &mut bounds)?;
+    if &name != b"ftyp" || ftyp.end - ftyp.start < 8 || (ftyp.end - ftyp.start) % 4 != 0 {
+        return None;
+    }
+    let mut brand = [0; 4];
+    file.read_exact(&mut brand).ok()?;
+    if !matches!(
+        &brand,
+        b"isom" | b"iso2" | b"iso4" | b"iso5" | b"iso6" | b"mp41" | b"mp42" | b"avc1"
+    ) {
+        return None;
+    }
+    let mut moov = None;
+    let mut data = false;
+    for _ in 0..4096 {
+        if bounds.is_empty() {
+            data.then_some(())?;
+            return valid_movie(file, moov?, true);
         }
-        if &header[4..] == kind {
-            return Some(start + prefix..end);
+        let (name, body) = next_atom(file, &mut bounds)?;
+        match &name {
+            b"moov" if moov.is_none() => moov = Some(body),
+            b"mdat" if !body.is_empty() => data = true,
+            b"free" | b"skip" | b"wide" | b"uuid" | b"meta" | b"sidx" | b"moof" | b"mfra"
+            | b"prft" | b"emsg" | b"pdin" | b"udta" => {}
+            _ => return None,
         }
-        start = end;
     }
     None
 }
 
 pub fn quicktime_identifier(path: &Path) -> Option<String> {
-    let mut file = File::open(path).ok()?;
+    quicktime_identifier_in(&mut File::open(path).ok()?)
+}
+
+/// Re-read metadata on an anonymous publication copy without reopening its path.
+pub fn quicktime_identifier_in(file: &mut File) -> Option<String> {
     let end = file.metadata().ok()?.len();
-    let moov = find_atom(&mut file, 0..end, b"moov")?;
-    quicktime_text(&mut file, moov, b"com.apple.quicktime.content.identifier")
+    let moov = find_atom(file, 0..end, b"moov")?;
+    quicktime_text(file, moov, b"com.apple.quicktime.content.identifier")
 }
 
 fn quicktime_text(file: &mut File, moov: std::ops::Range<u64>, key: &[u8]) -> Option<String> {

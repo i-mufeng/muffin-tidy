@@ -71,6 +71,7 @@ use std::collections::{HashMap, HashSet};
 
 mod group;
 mod metadata;
+pub(crate) use metadata::image_identifier;
 mod version;
 use version::Key;
 

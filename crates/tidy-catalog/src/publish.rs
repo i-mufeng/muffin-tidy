@@ -6,6 +6,7 @@ use std::fs::File;
 
 mod ledger;
 mod media;
+mod remap;
 mod runner;
 
 #[derive(Clone, Debug)]
@@ -89,6 +90,22 @@ pub struct Part {
     pub sha256: String,
     /// Lowercase hex for the adapter to convert to the server's wire encoding.
     pub sha1: String,
+    /// Local pairing evidence only. Never send the identifier in a lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_id: Option<String>,
+    /// Only a paired member with a replaced identifier has these fields.
+    /// sha256 always describes the original and sha1 the upload body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_sha1: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_cid: Option<String>,
+    /// Digests of the exact embedded MP4. The JPEG remains the only upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedded_motion_sha1: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedded_motion_sha256: Option<String>,
     pub modified_ms: i64,
 }
 
@@ -125,6 +142,8 @@ pub struct Status {
     pub revoked: bool,
     pub reason: Option<String>,
     pub remote_id: Option<String>,
+    #[serde(default)]
+    pub motion_id: Option<String>,
     pub checked_at: Option<i64>,
     pub next_run: i64,
 }
@@ -171,6 +190,8 @@ pub struct RemoteAsset {
     pub owner_id: String,
     pub sha1: String,
     pub available: bool,
+    /// True for VIDEO, false for IMAGE. Reject unknown types in the adapter.
+    pub video: bool,
     pub standalone: bool,
     pub private: bool,
     pub metadata_complete: bool,

@@ -560,6 +560,15 @@ impl Catalog {
     pub fn file_path(&self, file_id: &str) -> Result<PathBuf> {
         self.locate(file_id, false, false)
     }
+    /// Expected SHA-256 for verifying a caller-owned file handle outside the
+    /// catalog lock. Resolve its healthy managed location with file_path.
+    pub fn file_digest(&self, file_id: &str) -> Result<String> {
+        Ok(self.conn.query_row(
+            "SELECT sha256 FROM files WHERE file_id=?",
+            [file_id],
+            |row| row.get(0),
+        )?)
+    }
     pub fn verify_file(&self, file_id: &str) -> Result<PathBuf> {
         self.locate(file_id, true, false)
     }
