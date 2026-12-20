@@ -1,7 +1,9 @@
 use anyhow::Result;
 use rusqlite::{Connection, OpenFlags};
 use std::{fs, path::Path};
-use tempfile::{TempDir, tempdir};
+mod common;
+use common::tempdir;
+use tempfile::TempDir;
 use tidy_catalog::{
     Catalog,
     decisions::{Asset, Change, Query, Revision},

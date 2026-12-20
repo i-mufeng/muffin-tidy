@@ -1,6 +1,8 @@
 use anyhow::Result;
 use std::{fs, path::Path};
-use tempfile::{TempDir, tempdir};
+mod common;
+use common::tempdir;
+use tempfile::TempDir;
 use tidy_catalog::{
     Catalog,
     decisions::{Asset, Change, Edit, Query, Revision, View},

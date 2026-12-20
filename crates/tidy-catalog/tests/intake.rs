@@ -248,10 +248,7 @@ fn a_damaged_existing_original_is_never_trusted_or_overwritten() -> Result<()> {
 #[cfg(unix)]
 #[test]
 fn links_invalid_names_and_cycles_never_grant_access() -> Result<()> {
-    use std::{
-        ffi::OsStr,
-        os::unix::{ffi::OsStrExt, fs::symlink},
-    };
+    use std::os::unix::fs::symlink;
     let Library {
         mut cat,
         input,
@@ -265,7 +262,9 @@ fn links_invalid_names_and_cycles_never_grant_access() -> Result<()> {
         cat.inventory_source("redirect", &redirected, &Default::default())
             .is_err()
     );
-    fs::write(input.join(OsStr::from_bytes(b"bad\xff.jpg")), b"bad")?;
+    // APFS rejects invalid UTF-8 before discovery can observe it. A literal
+    // backslash is representable on both filesystems, but unsafe as a portable path.
+    fs::write(input.join(r"bad\path.jpg"), b"bad")?;
     fs::write(input.join("nul.JPG"), b"bad")?;
     fs::write(input.join("ok.JPG"), b"good")?;
     let scan = cat.inventory_source("scan", &input, &Default::default())?;
@@ -273,6 +272,23 @@ fn links_invalid_names_and_cycles_never_grant_access() -> Result<()> {
     assert_eq!((scan.candidates, scan.excluded, scan.errors), (1, 2, 2));
     let report = cat.start_import("start", &scan.batch_id, &input)?;
     assert_eq!((report.copied, report.errors), (1, 2));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn non_utf8_entry_is_reported_without_rewriting_its_name() -> Result<()> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let Library {
+        mut cat,
+        input,
+        _temp,
+    } = Library::new()?;
+    fs::write(input.join(OsStr::from_bytes(b"bad\xff.jpg")), b"bad")?;
+    let scan = cat.inventory_source("invalid", &input, &Default::default())?;
+    assert!(!scan.enumeration_complete);
+    assert_eq!((scan.candidates, scan.errors), (0, 1));
+    assert!(cat.items(&scan.batch_id, 0, 1)?[0].file_id.is_none());
     Ok(())
 }
 
