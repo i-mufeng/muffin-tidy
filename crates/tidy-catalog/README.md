@@ -44,9 +44,22 @@ mtidy-library restore BACKUP DIGEST OTHER_INDEX OTHER_MEDIA --json-only
 
 设置 `MTIDY_SECOND_DISK_TEST` 指向另一块盘的可写测试目录后，运行 `cargo test --locked -p tidy-catalog --test offline -- --nocapture`，可在该目录下自动创建临时快照并验证恢复。测试只操作自建的临时子目录。
 
-## 图库格式 v3
+## 图库格式 v4
 
-从 v2 首次打开时会在索引目录写入升级前的 SQLite 副本并在事务内升级。升级前仍应在独立磁盘封代并保留摘要。旧程序不能打开已经升级的库。回退时使用旧程序在新的空目录恢复升级前快照，保留升级后的库以核对期间新增的文件和决定。v3 可以核验并还原 v2 快照。
+新库使用 v4。v1–v3 需明确确认升级。先用旧程序在独立磁盘封存完整快照并另存摘要，然后关闭其他客户端。
+
+```text
+mtidy-library probe-upgrade INDEX MEDIA
+mtidy-library upgrade INDEX MEDIA PLAN_DIGEST
+```
+
+第一步只读。返回 `null` 表示无需升级，否则核对版本、图库 ID 和变更序号，将返回的 `digest` 传给第二步。确认后程序先在索引目录生成并独立核验 `migration-v*-before.sqlite`，再在事务中迁移。该副本仅含索引，不含原片。失败时保留现场和副本，停止写入并检查磁盘。旧程序无法打开 v4。回退请用旧程序将升级前的完整快照恢复到新目录，保留升级后的库以核对增量。v4 可核验并还原 v2、v3、v4 快照。
+
+## 离线候选与评测
+
+交互入口在桌面端。Rust 调用方可在展示建议前从中性浏览结果构造 [TrialPlan](src/analysis/trials.rs)。每个真实组是一条版本清单，`events` 可为空或与组数相等，相同编号合并拍摄事件，不能解除系统已有的关联。训练组必须恰好两张。开发集标注封存后可冻结一次 CPU 基线，测试集保持封存。先看推荐再打分只作为辅助反馈。升级前的历史曝光无法还原，旧模型停用并需重新评估。
+
+[候选](src/analysis/shortlist.rs) 使用现有评分，保留未评分成员。跨页明确范围只投影勾选成员。返回建议前先记录展示，`exposure_seq` 独立于 `change_seq`，备份还要比较 `charge_seq`。快照包含人工分组、事件、偏好和已封存的报告。恢复后无法获知截止时间之后的展示，旧事件不可用于新盲评，未完成试验失效。合成基线在 [vision-v1](../../tests/fixtures/vision-v1/)。
 
 下列能力通过 Rust 库和桌面端提供，原有 `mtidy` 和 `mtidy-library` 命令行参数不变。
 

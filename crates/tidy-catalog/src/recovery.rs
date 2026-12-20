@@ -45,13 +45,35 @@ const V3_TABLES: &[&str] = &[
     "publish_attempts",
     "publish_mappings",
 ];
+// Parent before child. Never carry per-instance grants, sessions or executable models.
+const V4_TABLES: &[&str] = &[
+    "ai_clear_history",
+    "ai_exclusions",
+    "ai_event_links",
+    "ai_trials",
+    "ai_trial_members",
+    "ai_choices",
+    "ai_gold",
+    "ai_exposures",
+    "ai_charges",
+    "ai_history",
+];
 fn tables(head: &Header) -> impl Iterator<Item = &'static str> {
-    TABLES.iter().copied().chain(
-        V3_TABLES
-            .iter()
-            .copied()
-            .filter(move |_| head.schema_version >= 3),
-    )
+    TABLES
+        .iter()
+        .copied()
+        .chain(
+            V3_TABLES
+                .iter()
+                .copied()
+                .filter(move |_| head.schema_version >= 3),
+        )
+        .chain(
+            V4_TABLES
+                .iter()
+                .copied()
+                .filter(move |_| head.schema_version >= 4),
+        )
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
@@ -60,6 +82,10 @@ pub struct Snapshot {
     pub digest: String,
     pub files: usize,
     pub through_seq: i64,
+    #[serde(default)]
+    pub exposure_seq: i64,
+    #[serde(default)]
+    pub charge_seq: i64,
     pub path: PathBuf,
 }
 
@@ -71,6 +97,10 @@ struct Header {
     instance_epoch: String,
     root_id: String,
     through_seq: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exposure_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    charge_seq: Option<i64>,
     generation_id: String,
     files: usize,
 }
@@ -88,9 +118,15 @@ struct Row {
     data: serde_json::Map<String, Json>,
 }
 
-fn header(conn: &Connection, generation_id: String) -> Result<Header> {
+fn header(conn: &Connection, generation_id: String, schema_version: i64) -> Result<Header> {
+    let watermarks = if schema_version >= 4 {
+        Some(review::watermarks(conn)?)
+    } else {
+        None
+    };
     Ok(conn.query_row("SELECT library_id,instance_epoch,root_id,change_seq,(SELECT count(*) FROM files) FROM library WHERE singleton=1",[],|r|Ok(Header{
-        library_id:r.get(0)?,instance_epoch:r.get(1)?,root_id:r.get(2)?,through_seq:r.get(3)?,files:r.get(4)?,schema_version:VERSION,generation_id
+        library_id:r.get(0)?,instance_epoch:r.get(1)?,root_id:r.get(2)?,through_seq:r.get(3)?,files:r.get(4)?,schema_version,generation_id,
+        exposure_seq:watermarks.map(|w|w.0),charge_seq:watermarks.map(|w|w.1)
     }))?)
 }
 
@@ -258,11 +294,11 @@ impl Object {
 fn validate_manifest(db: &Connection, boot: &Bootstrap) -> Result<()> {
     integrity(db)?;
     let head = &boot.header;
+    if head.schema_version >= 4 {
+        review::validate(db)?;
+    }
     ensure!(
-        Header {
-            schema_version: head.schema_version,
-            ..header(db, head.generation_id.clone())?
-        } == *head,
+        header(db, head.generation_id.clone(), head.schema_version)? == *head,
         "快照身份或修订不一致"
     );
     ensure!(!db.prepare("SELECT 1 FROM assets a LEFT JOIN asset_versions v ON a.asset_id=v.asset_id AND a.current_rev=v.asset_rev
@@ -294,7 +330,7 @@ fn verify(dir: &Path, trusted: &str, json_only: bool) -> Result<(Snapshot, Boots
     let db = if json_only {
         let mut db = Connection::open_in_memory()?;
         db.execute_batch(HEADER)?;
-        migrate(&mut db, &dir, true)?;
+        migrate(&mut db, &dir, true, None)?;
         let tx = db.transaction()?;
         tx.execute(
             "INSERT INTO library VALUES (1,?,?,?,?, 'offline','offline','')",
@@ -346,6 +382,8 @@ fn verify(dir: &Path, trusted: &str, json_only: bool) -> Result<(Snapshot, Boots
         Snapshot {
             generation_id: h.generation_id.clone(),
             through_seq: h.through_seq,
+            exposure_seq: h.exposure_seq.unwrap_or_default(),
+            charge_seq: h.charge_seq.unwrap_or_default(),
             files: h.files,
             path: dir,
             digest: trusted.to_owned(),
@@ -359,6 +397,9 @@ pub struct Stats {
     pub files: u64,
     pub assets: u64,
     pub change_seq: i64,
+    pub exposure_seq: i64,
+    pub charge_seq: i64,
+    pub pending_changes: bool,
     pub source_errors: u64,
     pub pending_backup: u64,
     pub pending_decisions: u64,
@@ -371,12 +412,22 @@ impl Catalog {
     pub fn stats(&self) -> Result<Stats> {
         self.check_roots()?;
         let count = |sql: &str| self.conn.query_row(sql, [], |r| r.get::<_, u64>(0));
-        let last_snapshot=self.conn.query_row("SELECT result FROM operation_receipts WHERE kind='snapshot' AND instance_epoch=? ORDER BY rowid DESC LIMIT 1",[&self.epoch],|r|r.get::<_,String>(0)).optional()?.map(|s|serde_json::from_str(&s)).transpose()?;
+        let last_snapshot:Option<Snapshot>=self.conn.query_row("SELECT result FROM operation_receipts WHERE kind='snapshot' AND instance_epoch=? ORDER BY rowid DESC LIMIT 1",[&self.epoch],|r|r.get::<_,String>(0)).optional()?.map(|s|serde_json::from_str(&s)).transpose()?;
+        let (exposure_seq, charge_seq) = review::watermarks(&self.conn)?;
+        let change_seq = self.change_seq()?;
+        let pending_changes = (change_seq, exposure_seq, charge_seq)
+            != last_snapshot
+                .as_ref()
+                .map(|s| (s.through_seq, s.exposure_seq, s.charge_seq))
+                .unwrap_or_default();
         Ok(Stats {
             last_snapshot,
             files: count("SELECT count(*) FROM files")?,
             assets: count("SELECT count(*) FROM assets WHERE state!='retired'")?,
-            change_seq: self.change_seq()?,
+            change_seq,
+            exposure_seq,
+            charge_seq,
+            pending_changes,
             source_errors: count("SELECT count(*) FROM import_items WHERE outcome='error'")?,
             pending_backup: count("SELECT count(*) FROM backup_pending")?,
             pending_decisions: count(
@@ -472,6 +523,7 @@ impl Catalog {
         )?;
         intake::reset_after_restore(&tx)?;
         publish::reset_after_restore(&tx)?;
+        review::reset_after_restore(&tx, h.schema_version)?;
         tx.execute(
             "UPDATE view_state SET settings=json_set(settings,'$.undo_id',null)",
             [],
@@ -494,7 +546,7 @@ pub(crate) fn finish_generation(
     let database = safe_path(dir, DATABASE)?;
 
     let db = db_at(dir)?;
-    let h = header(&db, generation_id)?;
+    let h = header(&db, generation_id, VERSION)?;
     let manifest = safe_path(dir, MANIFEST)?;
     let output = File::create_new(&manifest)?;
     write_manifest(&db, &h, BufWriter::new(&output))?;
@@ -522,6 +574,12 @@ pub(crate) fn finish_generation(
 
 #[test]
 fn previous_generation_is_readable_before_and_after_migration() -> Result<()> {
+    check_legacy_generation(2)?;
+    check_legacy_generation(3)
+}
+
+#[cfg(test)]
+fn check_legacy_generation(version: i64) -> Result<()> {
     let backup = tempfile::tempdir()?;
     let legacy = tempfile::tempdir()?;
     let mut conn = Connection::open_in_memory()?;
@@ -534,21 +592,44 @@ fn previous_generation_is_readable_before_and_after_migration() -> Result<()> {
     ] {
         conn.execute_batch(sql)?;
     }
-    conn.pragma_update(None, "user_version", 2)?;
+    if version >= 3 {
+        for sql in [
+            analysis::SCHEMA,
+            protection::SCHEMA,
+            publish::SCHEMA,
+            inbox::SCHEMA,
+            intake::portable::SCHEMA,
+        ] {
+            conn.execute_batch(sql)?;
+        }
+    }
+    conn.pragma_update(None, "user_version", version)?;
     let library_id = id();
     conn.execute(
         "INSERT INTO library VALUES (1,?,?,7,?, 'offline','offline','')",
         params![library_id, id(), id()],
     )?;
-    let old = Header {
-        schema_version: 2,
-        ..header(&conn, id())?
-    };
+    conn.execute_batch(
+        "INSERT INTO assets VALUES ('a',1,'complete','','{}',1),('b',1,'complete','','{}',1);
+         INSERT INTO asset_versions VALUES ('a',1,'a','{}','complete',1),('b',1,'b','{}','complete',1);
+         INSERT INTO decisions(asset_id,asset_rev,decision_rev,decision,change_seq) VALUES
+           ('a',1,1,'keep',2), ('b',1,0,'pending',1);",
+    )?;
+    if version == 3 {
+        conn.execute_batch(
+            "INSERT INTO analysis_groups VALUES ('group','a',5);
+             INSERT INTO analysis_members VALUES ('group','a',1),('group','b',1);
+             INSERT INTO analysis_preferences VALUES ('a',1,'b',1,1,1,25,7);
+             INSERT INTO analysis_models VALUES ('legacy','test','v1',7,'{}',1);",
+        )?;
+    }
+    let old = header(&conn, id(), version)?;
     let path = backup.path();
     let sql = path.join(DATABASE);
     let manifest = path.join(MANIFEST);
     db_backup(&conn, &sql)?;
     write_manifest(&conn, &old, File::create_new(&manifest)?)?;
+    assert!(!fs::read_to_string(&manifest)?.contains("exposure_seq"));
     let raw = serde_json::to_vec_pretty(&Bootstrap {
         header: old,
         sqlite_sha256: file_hash(&sql)?,
@@ -557,17 +638,52 @@ fn previous_generation_is_readable_before_and_after_migration() -> Result<()> {
     fs::write(path.join(INDEX), &raw)?;
     let trusted = digest(&raw);
     Catalog::verify_snapshot(path, &trusted)?;
-    migrate(&mut conn, legacy.path(), false)?;
-    assert!(fs::read_dir(legacy.path())?.any(|entry| {
-        entry.is_ok_and(|e| e.file_name().to_string_lossy().ends_with("-before.sqlite"))
-    }));
+    migrate(&mut conn, legacy.path(), false, Some("legacy"))?;
     assert_eq!(seq(&conn)?, 7);
+    assert_eq!(review::watermarks(&conn)?, (1, 0));
+    assert!(
+        !conn
+            .prepare("SELECT 1 FROM analysis_models WHERE active=1")?
+            .exists([])?
+    );
     for json_only in [false, true] {
         let root = tempfile::tempdir()?;
         let media = tempfile::tempdir()?;
         let mut cat = Catalog::restore(path, &trusted, root.path(), media.path(), json_only)?;
         assert_eq!(cat.library_id(), library_id);
         assert_eq!(cat.change_seq()?, 7);
+        assert_eq!(review::watermarks(&cat.conn)?, (1, 0));
+        assert!(
+            cat.conn
+                .prepare("SELECT 1 FROM decisions WHERE asset_id='a' AND decision='keep'")?
+                .exists([])?
+        );
+        assert!(
+            cat.conn
+                .prepare("SELECT 1 FROM ai_exposures WHERE asset_id='b' AND source='legacy'")?
+                .exists([])?
+        );
+        assert!(
+            !cat.conn
+                .prepare("SELECT 1 FROM analysis_models")?
+                .exists([])?
+        );
+        if version == 3 {
+            assert!(
+                cat.conn
+                    .prepare(
+                        "SELECT 1 FROM analysis_members WHERE group_id='group' AND asset_id='b'"
+                    )?
+                    .exists([])?
+            );
+            assert!(
+                cat.conn
+                    .prepare(
+                        "SELECT 1 FROM analysis_preferences WHERE first_id='a' AND chose_first=1"
+                    )?
+                    .exists([])?
+            );
+        }
         assert!(cat.publication_targets()?.is_empty());
         assert!(cat.protection_status()?.is_empty());
         let next = tempfile::tempdir()?;

@@ -158,8 +158,11 @@ pub struct Evaluation {
     pub candidate_id: Option<String>,
 }
 
+pub mod evaluation;
 mod grouping;
 mod ranking;
+pub mod shortlist;
+pub mod trials;
 mod visual;
 
 impl Profile {
@@ -345,6 +348,7 @@ impl Catalog {
                         ranking::activate(&tx, edit.choice.as_deref().context("未选择候选模型")?)?
                     }
                     "rollback" | "clear" => {
+                        trials::reset_models(&tx, action == "clear")?;
                         tx.execute_batch("DELETE FROM analysis_models; UPDATE analysis_settings SET fence=fence+1;")?;
                         if action == "clear" {
                             tx.execute("DELETE FROM analysis_cache", [])?;
@@ -355,6 +359,7 @@ impl Catalog {
             }
             "prefer" | "blind_prefer" => {
                 ensure!(count == 2, "偏好比较只记录明确比较的两项");
+                trials::guard_preference(&tx, &edit.revisions)?;
                 let (mut a, mut b) = (&edit.revisions[0], &edit.revisions[1]);
                 if a.asset_id > b.asset_id {
                     std::mem::swap(&mut a, &mut b);
@@ -398,6 +403,7 @@ impl Catalog {
                 }
                 let version = bump(&tx)?;
                 change_groups(&tx, edit, version)?;
+                trials::invalidate_if_linked(&tx)?;
             }
             _ => bail!("未知分析操作"),
         }
@@ -479,6 +485,14 @@ fn change_groups(conn: &Connection, edit: &AnalysisEdit, version: i64) -> Result
             "INSERT INTO analysis_members VALUES(?,?,?)",
             params![key, r.asset_id, r.asset_rev],
         )?;
+        // Resetting the visible group cannot release a related photograph
+        // from a held-out or previously exposed event.
+        if edit.revisions.len() > 1 && edit.action != "split" {
+            conn.execute(
+                "INSERT INTO ai_event_links(asset_id,group_id) VALUES(?,?)",
+                params![r.asset_id, key],
+            )?;
+        }
     }
     Ok(())
 }

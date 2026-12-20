@@ -4,8 +4,21 @@ use super::*;
 const BASELINE: [f64; 3] = [0.60, 0.30, 0.10];
 #[derive(Serialize, Deserialize)]
 struct Model {
+    #[serde(default)]
+    evidence: String,
     evaluation: Evaluation,
     weights: [f64; 3],
+}
+
+// A model is a disposable cache, never a prerequisite for viewing or editing
+// groups. Treat an unreadable payload as absent, but propagate SQL failures.
+fn decode_model(key: &str, payload: &[u8]) -> Option<Model> {
+    let model: Model = serde_json::from_slice(payload).ok()?;
+    let norm = model.weights.iter().map(|v| v.abs()).sum::<f64>();
+    (model.evaluation.candidate_id.as_deref() == Some(key)
+        && !model.evidence.is_empty()
+        && (norm - 1.0).abs() < 1e-9)
+        .then_some(model)
 }
 
 pub(super) fn score(input: [f64; 3], weights: Option<[f64; 3]>) -> f64 {
@@ -29,7 +42,7 @@ fn stats(conn: &Connection) -> Result<Evaluation> {
         [],|r|Ok((r.get(0)?,r.get(1)?)))?;
     Ok(Evaluation {
         has_models: conn
-            .prepare_cached("SELECT 1 FROM analysis_models LIMIT 1")?
+            .prepare_cached("SELECT 1 FROM analysis_models WHERE trained_seq>=0 LIMIT 1")?
             .exists([])?,
         preferences,
         elapsed_ms,
@@ -43,14 +56,26 @@ pub(super) fn model(
     conn: &Connection,
     profile: &Profile,
 ) -> Result<(Evaluation, Option<[f64; 3]>)> {
-    let previous: Option<(String, bool, i64)> = conn.query_row(
-        "SELECT payload,active,trained_seq FROM analysis_models WHERE model_id=? AND preprocessing_rev=? ORDER BY rowid DESC LIMIT 1",
-        params![profile.model_id,profile.preprocessing_rev],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    let previous: Option<(String, Vec<u8>, bool, i64)> = conn
+        .query_row(
+            "SELECT model_key,CAST(payload AS BLOB),active,trained_seq FROM analysis_models
+         WHERE model_id=? AND preprocessing_rev=? AND trained_seq>=0 ORDER BY rowid DESC LIMIT 1",
+            params![profile.model_id, profile.preprocessing_rev],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
     let current = stats(conn)?;
-    let Some((payload, active, trained)) = previous else {
+    let Some((key, payload, active, trained)) = previous else {
         return Ok((current, None));
     };
-    let mut m: Model = serde_json::from_str(&payload)?;
+    let Some(mut m) = decode_model(&key, &payload) else {
+        return Ok((current, None));
+    };
+    if (active && !m.evaluation.eligible)
+        || m.evidence != dataset(conn, &trials::Events::collect(conn, &[])?)?.digest
+    {
+        return Ok((current, None));
+    }
     m.evaluation.false_matches = current.false_matches;
     m.evaluation.missed_matches = current.missed_matches;
     m.evaluation.active = active;
@@ -62,16 +87,19 @@ pub(super) fn model(
 }
 
 pub(super) fn activate(conn: &Connection, key: &str) -> Result<()> {
-    let (payload, trained): (String, i64) = conn.query_row(
-        "SELECT payload,trained_seq FROM analysis_models WHERE model_key=?",
+    let (payload, trained): (Vec<u8>, i64) = conn.query_row(
+        "SELECT CAST(payload AS BLOB),trained_seq FROM analysis_models WHERE model_key=? AND trained_seq>=0",
         [key],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let model: Model = serde_json::from_str(&payload)?;
+    let model = decode_model(key, &payload).context("偏好模型已损坏，请重新评估")?;
     ensure!(
-        model.evaluation.eligible && trained == seq(conn)?,
+        model.evaluation.eligible
+            && trained == seq(conn)?
+            && model.evidence == dataset(conn, &trials::Events::collect(conn, &[])?)?.digest,
         "偏好样本不足、没有收益或图库已变化，请重新评估"
     );
+    trials::reset_models(conn, false)?;
     conn.execute("UPDATE analysis_models SET active=(model_key=?)", [key])?;
     Ok(())
 }
@@ -84,132 +112,102 @@ struct Choice {
     blind: bool,
 }
 
-/// A comparison may span two files from the same burst, copies from different
-/// imports, or files with different camera clocks. Keep all connected evidence
-/// together. Misclassifying two trips as one just reduces the available data.
-#[derive(Default)]
-struct Events {
-    parent: Vec<usize>,
-    files: HashMap<String, usize>,
-    batches: HashMap<String, usize>,
-    unknown_time: HashSet<String>,
-    by_time: Vec<(i64, usize)>,
-}
-impl Events {
-    fn root(&mut self, mut i: usize) -> usize {
-        while self.parent[i] != i {
-            self.parent[i] = self.parent[self.parent[i]];
-            i = self.parent[i];
-        }
-        i
-    }
-    fn join(&mut self, a: usize, b: usize) {
-        let a = self.root(a);
-        let b = self.root(b);
-        self.parent[a.max(b)] = a.min(b);
-    }
-    fn add(&mut self, file: &str, scene: &grouping::Scene) -> usize {
-        let event = self.parent.len();
-        self.parent.push(event);
-        if let Some(prior) = self.files.insert(file.into(), event) {
-            self.join(prior, event);
-        }
-        if let Some(time) = scene.timestamp.filter(|_| !scene.fallback) {
-            self.by_time.push((time, event));
-        } else {
-            self.unknown_time.insert(scene.batch.clone());
-        }
-        event
-    }
-    fn finish(&mut self, records: &[Record]) {
-        // Missing EXIF must not put two samples from one import in both splits.
-        for r in records {
-            if self.unknown_time.contains(&r.batch) {
-                if let Some(prior) = self.batches.insert(r.batch.clone(), r.event) {
-                    self.join(prior, r.event);
-                }
-            }
-        }
-        let mut times = std::mem::take(&mut self.by_time);
-        times.sort_unstable();
-        for pair in times.windows(2) {
-            if pair[0].0.abs_diff(pair[1].0) <= 1800 {
-                self.join(pair[0].1, pair[1].1);
-            }
-        }
-    }
+#[derive(Serialize)]
+struct Pair {
+    first: String,
+    first_rev: i64,
+    second: String,
+    second_rev: i64,
+    chose_first: bool,
+    blind: bool,
+    event: usize,
 }
 
-struct Record {
-    batch: String,
-    event: usize,
-    input: Option<[f64; 3]>,
+struct Dataset {
+    pairs: Vec<Pair>,
+    digest: String,
 }
-fn choices(conn: &Connection, profile: &Profile) -> Result<Vec<Choice>> {
+
+/// Assign deterministic ordinals after isolation, before dropping undecodable
+/// pairs. A bridge between events changes this signature even when no rating
+/// or asset revision changes. Adding an unrelated file does not.
+fn dataset(conn: &Connection, events: &trials::Events) -> Result<Dataset> {
     let mut stmt=conn.prepare(
-        "SELECT p.first_id,p.second_id,p.chose_first,p.blind FROM analysis_preferences p
+        "SELECT p.first_id,p.second_id,p.chose_first,p.blind,p.change_seq,p.first_rev,p.second_rev FROM analysis_preferences p
          JOIN available_assets a ON a.asset_id=p.first_id AND a.current_rev=p.first_rev AND a.state='complete'
          JOIN available_assets b ON b.asset_id=p.second_id AND b.current_rev=p.second_rev AND b.state='complete'
          ORDER BY p.first_id,p.second_id")?;
     let mut rows = stmt.query([])?;
-    let mut events = Events::default();
-    let mut records = Vec::<Record>::new();
-    let mut index = HashMap::new();
     let mut pairs = vec![];
+    let mut ordinals = HashMap::new();
     while let Some(row) = rows.next()? {
-        let mut ids = vec![];
-        for n in 0..=1 {
-            let key: String = row.get(n)?;
-            if let Some(&i) = index.get(&key) {
-                ids.push(i);
-                continue;
-            }
-            let a = current_asset(conn, &key)?;
-            let Some(scene) = grouping::scene(conn, &a, profile)? else {
-                continue;
-            };
-            let Some(file) = primary(&a) else { continue };
-            let event = events.add(file, &scene);
-            index.insert(key, records.len());
-            ids.push(records.len());
-            records.push(Record {
-                batch: scene.batch,
+        let first: String = row.get(0)?;
+        let blind = row.get(3)?;
+        if let Some(key) = events.legacy_event(&first, blind, row.get(4)?)? {
+            let ordinal = ordinals.len();
+            let event = *ordinals.entry(key).or_insert(ordinal);
+            pairs.push(Pair {
+                first,
+                second: row.get(1)?,
+                chose_first: row.get(2)?,
+                blind,
                 event,
-                input: scene.visual.and_then(|v| v.factors),
+                first_rev: row.get(5)?,
+                second_rev: row.get(6)?,
             });
         }
-        if let [a, b] = ids.as_slice() {
-            let (winner, other) = if row.get::<_, bool>(2)? {
-                (*a, *b)
-            } else {
-                (*b, *a)
-            };
-            events.join(records[winner].event, records[other].event);
-            pairs.push((winner, other, row.get::<_, bool>(3)?));
+    }
+    Ok(Dataset {
+        digest: digest(&serde_json::to_vec(&pairs)?),
+        pairs,
+    })
+}
+
+pub(super) fn revalidate(conn: &Connection, events: &trials::Events) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT model_key,CAST(payload AS BLOB) FROM analysis_models WHERE trained_seq>=0",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let expected = dataset(conn, events)?.digest;
+    for (key, payload) in rows {
+        if decode_model(&key, &payload).is_none_or(|m| m.evidence != expected) {
+            conn.execute("DELETE FROM analysis_models WHERE model_key=?", [key])?;
         }
     }
-    events.finish(&records);
-    // Even a comparison whose thumbnails failed still reserves the entire event.
-    let blind_events = pairs
-        .iter()
-        .filter(|p| p.2)
-        .map(|p| events.root(records[p.0].event))
-        .collect::<HashSet<_>>();
-    Ok(pairs
-        .into_iter()
-        .filter_map(|(a, b, blind)| {
-            let event = events.root(records[a].event);
-            if !blind && blind_events.contains(&event) {
-                return None;
+    Ok(())
+}
+
+fn choices(conn: &Connection, profile: &Profile, pairs: &[Pair]) -> Result<Vec<Choice>> {
+    let mut inputs = HashMap::new();
+    let mut choices = vec![];
+    for p in pairs {
+        for key in [&p.first, &p.second] {
+            if !inputs.contains_key(key) {
+                let asset = current_asset(conn, key)?;
+                let input = grouping::scene(conn, &asset, profile)?
+                    .and_then(|s| s.visual)
+                    .and_then(|v| v.factors);
+                inputs.insert(key, input);
             }
-            Some(Choice {
-                event,
-                winner: records[a].input?,
-                other: records[b].input?,
-                blind,
-            })
-        })
-        .collect())
+        }
+        if let (Some(a), Some(b)) = (inputs[&p.first], inputs[&p.second]) {
+            let (winner, other) = if p.chose_first { (a, b) } else { (b, a) };
+            choices.push(Choice {
+                event: p.event,
+                winner,
+                other,
+                blind: p.blind,
+            });
+        }
+    }
+    Ok(choices)
 }
 
 /// Pairwise logistic ranking over three interpretable factors. Normalize the
@@ -282,11 +280,13 @@ impl Catalog {
         ensure!(seq(&tx)? == expected, "图库视图已变化，请重新加载");
         ensure!(!settings(&tx)?.0, "分析已暂停");
         let mut evaluation = stats(&tx)?;
-        let weights = evaluate(&choices(&tx, profile)?, &mut evaluation);
+        let data = dataset(&tx, &trials::Events::collect(&tx, &[])?)?;
+        let weights = evaluate(&choices(&tx, profile, &data.pairs)?, &mut evaluation);
         let candidate = id();
         evaluation.candidate_id = Some(candidate.clone());
         evaluation.has_models = true;
         let model = Model {
+            evidence: data.digest,
             weights,
             evaluation,
         };

@@ -457,6 +457,58 @@ fn blind_event_is_not_training_data_and_a_better_candidate_requires_activation()
 }
 
 #[test]
+fn retired_or_corrupt_models_do_not_block_rule_scores_and_manual_groups() -> Result<()> {
+    let (_temp, mut c) = library()?;
+    let a = ingest(&mut c, "old", &["a.jpg", "b.jpg"])?;
+    let profile = Profile::default();
+    for asset in &a {
+        analyze(&mut c, asset, Some(&frame(90, 30)), &profile)?;
+    }
+    let baseline = view(&c)?.groups[0].members[0].score;
+    assert!(baseline.is_some());
+    let db = rusqlite::Connection::open(c.root().join("catalog.sqlite"))?;
+    db.execute(
+        "INSERT INTO analysis_models VALUES('legacy',?,?,-1,'{}',0)",
+        rusqlite::params![profile.model_id, profile.preprocessing_rev],
+    )?;
+    assert!(!view(&c)?.evaluation.has_models);
+    assert!(edit(&mut c, "activate", &[], Some("legacy".into())).is_err());
+    edit(&mut c, "merge", &a, None)?;
+    edit(&mut c, "pin", &a, Some(a[0].asset_id.clone()))?;
+    for payload in [b"{".as_slice(), &[0xff]] {
+        db.execute(
+            "INSERT INTO analysis_models VALUES('broken',?,?,?,CAST(? AS TEXT),1)",
+            rusqlite::params![
+                profile.model_id,
+                profile.preprocessing_rev,
+                c.change_seq()?,
+                payload
+            ],
+        )?;
+        let result = view(&c)?;
+        assert!(!result.evaluation.active && result.evaluation.candidate_id.is_none());
+        assert_eq!(result.groups[0].members[0].score, baseline);
+        assert!(
+            !c.vision_candidates(&Query::default(), &profile)?
+                .evaluation
+                .active
+        );
+        assert!(edit(&mut c, "activate", &[], Some("broken".into())).is_err());
+        edit(&mut c, "reset", &a, None)?;
+        assert!(!view(&c)?.evaluation.has_models);
+    }
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM analysis_models WHERE trained_seq=-1",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn reject_changed_revisions_without_creating_implicit_preferences() -> Result<()> {
     let (_temp, mut c) = library()?;
     let a = ingest(&mut c, "rev", &["a.jpg", "b.jpg"])?;

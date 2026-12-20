@@ -12,6 +12,8 @@ use tidy_catalog::{
 
 const HELP: &str = "mtidy-library
   init ROOT MEDIA
+  probe-upgrade ROOT MEDIA
+  upgrade ROOT MEDIA PLAN_DIGEST
   stats ROOT MEDIA
   inventory ROOT MEDIA SOURCE [--operation-id ID]
   batches ROOT MEDIA
@@ -28,6 +30,11 @@ const HELP: &str = "mtidy-library
   restore SNAPSHOT DIGEST NEW_ROOT NEW_MEDIA [--json-only]
 
 All directories must already exist. Use absolute source paths. Store the snapshot digest separately.
+Upgrading prevents older builds from opening this index. Keep a separate backup of the originals.
+probe-upgrade is read-only. To confirm, pass its digest to upgrade. The verified rollback copy
+in ROOT (migration-v*-before.sqlite) covers the index only.
+Legacy groups and preferences are retained. Prior exposures are unknown, so the old model must
+be re-evaluated and historical events cannot be used for new independent trials.
 items defaults to offset 0 and limit 100 (1–256).
 Use a fixed operation ID before the first call and reuse it to retrieve a lost response.
 Use a new ID to retry the remaining work in a partially completed batch.
@@ -89,11 +96,17 @@ fn run(args: &[&str], operation_id: Option<&str>) -> Result<Value> {
     let [cmd, root, media, rest @ ..] = args else {
         bail!(HELP)
     };
-    // Opening a library can migrate or reconcile it. Delay that until the
+    // Opening a library can reconcile it. Delay that until the
     // command, argument count and JSON input have been validated.
     let open = || Catalog::open(Path::new(root), Path::new(media));
     let op = || operation_id.map(str::to_owned).unwrap_or_else(id);
     Ok(match (*cmd, rest) {
+        ("probe-upgrade", []) => {
+            to_value(Catalog::probe_upgrade(Path::new(root), Path::new(media))?)?
+        }
+        ("upgrade", [digest]) => {
+            to_value(Catalog::open_upgrading(Path::new(root), Path::new(media), digest)?.stats()?)?
+        }
         ("init" | "stats", []) => {
             let c = if *cmd == "init" {
                 Catalog::create(Path::new(root), Path::new(media))?

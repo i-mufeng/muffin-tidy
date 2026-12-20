@@ -1,0 +1,23 @@
+{
+  "protocol": "vision-v1",
+  "profile": {"model_id":"local-rules-v1","preprocessing_rev":"oriented-luma-v1"},
+  "s03_active": false,
+  "asset_rev": 1,
+  "decision_rev": 0,
+  "deltas": [24,23,22,21,20],
+  "technical_scores": [85.5,83.2,80.9,78.6,76.2],
+  "references": [
+    {"event_id":"event-A","group_id":"truth-A","members":["A","A2","A3","A4","A5"],"first":"A","acceptable":["A"],"required":["A"],"skip":false},
+    {"event_id":"event-B","group_id":"truth-B","members":["B","B2","B3","B4","B5"],"first":"B","acceptable":["B"],"required":["B"],"skip":false},
+    {"event_id":"event-C","group_id":"truth-C","members":["C","C2","C3","C4","C5"],"first":"C","acceptable":["C"],"required":["C"],"skip":false},
+    {"event_id":"event-D","group_id":"truth-D","members":["D","D2","D3","D4","D5"],"first":"D","acceptable":["D"],"required":["D"],"skip":false},
+    {"event_id":"event-E","group_id":"truth-E","members":["E2","E3","E4","E5","E"],"first":"E","acceptable":["E"],"required":["E"],"skip":false}
+  ],
+  "predictions": [
+    {"group_id":"predicted-A","members":["A","A2","A3","A4","A5"],"candidates":["A","A2","A3","A4"],"winner":"A","cloud_winner":"A","fallback":false,"unscored":0},
+    {"group_id":"predicted-B","members":["B","B2","B3","B4","B5"],"candidates":["B","B2","B3","B4"],"winner":"B","cloud_winner":"B","fallback":false,"unscored":0},
+    {"group_id":"predicted-C","members":["C","C2","C3","C4","C5"],"candidates":["C","C2","C3","C4"],"winner":"C2","cloud_winner":"C2","fallback":false,"unscored":0},
+    {"group_id":"predicted-D","members":["D","D2","D3","D4","D5"],"candidates":["D","D2","D3","D4"],"winner":"D","cloud_winner":null,"fallback":true,"unscored":0},
+    {"group_id":"predicted-E","members":["E2","E3","E4","E5","E"],"candidates":["E2","E3","E4","E5"],"winner":"E2","cloud_winner":"E2","fallback":false,"unscored":0}
+  ]
+}

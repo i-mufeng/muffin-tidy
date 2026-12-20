@@ -16,7 +16,7 @@ use tidy_core::{
     staging::hash_path,
 };
 
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 const DATABASE: &str = "catalog.sqlite";
 const MARKER: &str = ".muffin-root";
 const HEADER: &str = r#"
@@ -45,6 +45,7 @@ pub mod intake;
 pub mod protection;
 pub mod publish;
 pub mod recovery;
+mod review;
 pub fn directory_identity(path: &Path) -> Result<(PathBuf, String)> {
     let dir = checked_root(path)?;
     let stamp = identity(&dir)?;
@@ -294,6 +295,17 @@ struct Marker {
     root_id: String,
 }
 
+/// Consent is tied to one source database, version, epoch, and revision.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpgradePlan {
+    pub from_version: i64,
+    pub to_version: i64,
+    pub library_id: String,
+    pub epoch: String,
+    pub change_seq: i64,
+    pub digest: String,
+}
+
 pub struct Catalog {
     pub(crate) conn: Connection,
     pub(crate) media: PathBuf,
@@ -335,19 +347,22 @@ pub(crate) fn db_backup(conn: &Connection, path: &Path) -> Result<()> {
     integrity(&out)?;
     Ok(())
 }
-fn migrate(conn: &mut Connection, root: &Path, fresh: bool) -> Result<()> {
+fn version(conn: &Connection) -> Result<i64> {
     let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(
         (1..=VERSION).contains(&current),
         "不支持此图库版本 {current}"
     );
-    if current == VERSION {
-        return Ok(());
-    }
-    let prefix = format!("migration-v{current}-{}", id());
-    if !fresh {
-        db_backup(conn, &root.join(format!("{prefix}-before.sqlite")))?;
-    }
+    Ok(current)
+}
+
+fn migrate(
+    conn: &mut Connection,
+    root: &Path,
+    restoring: bool,
+    prefix: Option<&str>,
+) -> Result<()> {
+    let current = version(conn)?;
     let result = (|| -> Result<()> {
         let tx = conn.transaction()?;
         if current < 2 {
@@ -371,15 +386,23 @@ fn migrate(conn: &mut Connection, root: &Path, fresh: bool) -> Result<()> {
                 tx.execute_batch(sql)?;
             }
         }
+        if current < 4 {
+            review::install(&tx)?;
+            // A restore must insert the singleton from its manifest first.
+            if !restoring {
+                review::initialize_history(&tx, prefix.is_some())?;
+            }
+        }
         tx.pragma_update(None, "user_version", VERSION)?;
         integrity(&tx)?;
         tx.commit()?;
         Ok(())
     })();
-    if result.is_err() && !fresh {
+    if let (Err(_), Some(prefix)) = (&result, prefix) {
         db_backup(conn, &root.join(format!("{prefix}-failed.sqlite")))?;
+        return result.context("升级失败，已回滚并保留迁移前和失败现场的数据库副本");
     }
-    result.context("升级失败，已回滚并保留迁移前和失败现场的数据库副本")
+    result
 }
 
 impl Catalog {
@@ -423,7 +446,7 @@ impl Catalog {
         fs::create_dir(media.join(".staging"))?;
         let path = safe_path(&root, DATABASE)?;
         File::create_new(&path)?.sync_all()?;
-        let mut conn = connect(&root)?;
+        let mut conn = connect(&root, false)?;
         let identities = [identity(&root)?, identity(&media)?];
         let tx = conn.transaction()?;
         tx.execute_batch(HEADER)?;
@@ -433,7 +456,7 @@ impl Catalog {
         tx.execute("INSERT INTO library(singleton,library_id,instance_epoch,root_id,db_identity,media_identity,last_path) VALUES (1,?,?,?,?,?,?)",
             params![library_id,epoch,root_id,identities[0],identities[1],media.to_str()])?;
         tx.commit()?;
-        migrate(&mut conn, &root, true)?;
+        migrate(&mut conn, &root, restoring, None)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         Ok(Self {
             conn,
@@ -448,14 +471,15 @@ impl Catalog {
         })
     }
 
-    pub fn open(root: &Path, media: &Path) -> Result<Self> {
+    fn inspect_catalog(root: &Path, media: &Path) -> Result<(Self, String)> {
         let (root, media) = roots(root, media)?;
         let leases = [exclusive(&root, false)?, exclusive(&media, false)?];
-        let conn = connect(&root)?;
+        let conn = connect(&root, true)?;
+        version(&conn)?;
         let (library_id,epoch,root_id,identities,last_path)=conn.query_row(
             "SELECT library_id,instance_epoch,root_id,db_identity,media_identity,last_path FROM library WHERE singleton=1",
             [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,[r.get(3)?,r.get(4)?],r.get::<_,String>(5)?)))?;
-        let mut cat = Self {
+        let cat = Self {
             conn,
             db_file: identity(&root.join(DATABASE))?,
             root,
@@ -479,8 +503,92 @@ impl Catalog {
                     .exists([])?,
             "此恢复未完成，请保留现场并选择其他空目录重试"
         );
-        migrate(&mut cat.conn, &cat.root, false)?;
+        Ok((cat, last_path))
+    }
+
+    fn upgrade_plan(&self, db: &Connection) -> Result<Option<UpgradePlan>> {
+        let from_version = version(db)?;
+        if from_version == VERSION {
+            return Ok(None);
+        }
+        let change_seq = seq(db)?;
+        ensure!(db.prepare("SELECT 1 FROM library WHERE singleton=1 AND library_id=? AND instance_epoch=? AND root_id=? AND db_identity=? AND media_identity=?")?
+            .exists(params![self.library_id,self.epoch,self.root_id,self.identities[0],self.identities[1]])?, "待迁移图库身份已变化");
+        let digest = digest(&serde_json::to_vec(&(
+            from_version,
+            VERSION,
+            &self.library_id,
+            &self.epoch,
+            &self.root_id,
+            change_seq,
+            &self.identities,
+            &self.db_file,
+        ))?);
+        Ok(Some(UpgradePlan {
+            from_version,
+            to_version: VERSION,
+            library_id: self.library_id.clone(),
+            epoch: self.epoch.clone(),
+            change_seq,
+            digest,
+        }))
+    }
+
+    /// Read-only; neither ordinary open nor a background job can accept an upgrade.
+    pub fn probe_upgrade(root: &Path, media: &Path) -> Result<Option<UpgradePlan>> {
+        let (cat, _) = Self::inspect_catalog(root, media)?;
+        cat.upgrade_plan(&cat.conn)
+    }
+
+    pub fn open(root: &Path, media: &Path) -> Result<Self> {
+        Self::open_checked(root, media, None)
+    }
+
+    /// Confirm the upgrade after warning that older builds cannot open this catalog.
+    /// The recovery point covers the index only; keep the originals separately.
+    pub fn open_upgrading(root: &Path, media: &Path, digest: &str) -> Result<Self> {
+        Self::open_checked(root, media, Some(digest))
+    }
+
+    fn open_checked(root: &Path, media: &Path, consent: Option<&str>) -> Result<Self> {
+        let (mut cat, last_path) = Self::inspect_catalog(root, media)?;
+        let plan = cat.upgrade_plan(&cat.conn)?;
+        let prefix = if let Some(ref upgrade) = plan {
+            ensure!(
+                consent == Some(&upgrade.digest),
+                "旧版图库需要确认升级。请先运行 probe-upgrade，再使用返回的摘要运行 upgrade。旧版无法打开升级后的图库，请另存原片备份"
+            );
+            let prefix = format!("migration-v{}-{}", upgrade.from_version, id());
+            let path = cat.root.join(format!("{prefix}-before.sqlite"));
+            db_backup(&cat.conn, &path)?;
+            // Reopen the standalone rollback copy independently before granting write access.
+            let copy = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            copy.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+            integrity(&copy)?;
+            ensure!(
+                cat.upgrade_plan(&copy)? == plan,
+                "迁移前恢复点身份或修订不匹配"
+            );
+            Some(prefix)
+        } else {
+            ensure!(consent.is_none(), "升级计划已失效，请重新打开");
+            None
+        };
+        cat.check_roots()?;
+        cat.conn = connect(&cat.root, false)?;
+        cat.check_roots()?;
+        ensure!(
+            cat.upgrade_plan(&cat.conn)? == plan,
+            "图库已变化，请重新确认升级"
+        );
+        if let Some(prefix) = prefix {
+            migrate(&mut cat.conn, &cat.root, false, Some(&prefix))?;
+        }
         cat.conn.pragma_update(None, "journal_mode", "WAL")?;
+        let tx = cat.conn.transaction()?;
+        review::validate(&tx)?;
+        review::revoke_session(&tx)?;
+        tx.commit()?;
         if Path::new(&last_path) != cat.media {
             let keys=cat.conn.prepare("SELECT file_id FROM locations WHERE health='healthy' ORDER BY file_id LIMIT 16")?
                 .query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -576,14 +684,83 @@ impl Catalog {
         self.locate(file_id, true, true)
     }
 }
-fn connect(root: &Path) -> Result<Connection> {
+/// Check the source before SQLite's pager can discard logs belonging to an
+/// empty database. A cold rollback journal has a zero first byte (or no bytes).
+fn probe_has_wal(root: &Path, path: &Path) -> Result<bool> {
+    use std::io::Read;
+    let mut main = File::open(path)?;
+    let size = main.metadata()?.len();
+    let mut header = [0; 18];
+    main.read_exact(&mut header)
+        .context("图库索引文件为空或已截断")?;
+    let page_size = match u16::from_be_bytes([header[16], header[17]]) {
+        1 => 65536,
+        value => u64::from(value),
+    };
+    ensure!(
+        &header[..16] == b"SQLite format 3\0"
+            && page_size >= 512
+            && page_size.is_power_of_two()
+            && size >= page_size,
+        "图库索引文件损坏，请保留日志和原文件"
+    );
+    let journal = root.join(format!("{DATABASE}-journal"));
+    if journal.try_exists()? {
+        let mut first = [0];
+        ensure!(
+            File::open(journal)?.read(&mut first)? == 0 || first[0] == 0,
+            "图库包含待恢复的回滚日志，请保留现场"
+        );
+    }
+    let wal = root.join(format!("{DATABASE}-wal"));
+    Ok(wal.try_exists()? && fs::metadata(wal)?.len() > 0)
+}
+
+fn connect(root: &Path, read_only: bool) -> Result<Connection> {
     for suffix in ["", "-wal", "-shm", "-journal"] {
         safe_path(root, &format!("{DATABASE}{suffix}"))?;
     }
-    let conn = Connection::open_with_flags(
-        root.join(DATABASE),
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let path = root.join(DATABASE);
+    let conn = if read_only {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        // In WAL mode even a normal read-only connection may create sidecars.
+        // Both directory leases exclude writers. Keep a crash WAL's index
+        // private in memory; immutable alone would silently ignore its commits.
+        let uri = path
+            .to_str()
+            .context("数据库路径无效")?
+            .replace('%', "%25")
+            .replace('?', "%3f")
+            .replace('#', "%23");
+        #[cfg(windows)]
+        let uri = format!("/{}", uri.replace('\\', "/"));
+        let mode = if probe_has_wal(root, &path)? {
+            if cfg!(windows) {
+                "vfs=win32-none"
+            } else {
+                "vfs=unix-none"
+            }
+        } else {
+            "immutable=1"
+        };
+        let source = Connection::open_with_flags(
+            format!("file:{uri}?{mode}"),
+            flags | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        // With a private WAL index the pager can obtain an exclusive lock
+        // even on a read-only connection. Never checkpoint or unlink on close.
+        source.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )?;
+        source.execute_batch("PRAGMA locking_mode=EXCLUSIVE; PRAGMA query_only=ON;")?;
+        source
+    } else {
+        Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?
+    };
     conn.busy_timeout(Duration::from_secs(2))?;
     conn.execute_batch(
         "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;",
@@ -637,6 +814,32 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn header_only_upgrade_installs_the_whole_schema() -> Result<()> {
+        let root = tempdir()?;
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(HEADER)?;
+        db.execute(
+            "INSERT INTO library VALUES(1,'id','epoch',5,'root','media','index','')",
+            [],
+        )?;
+        migrate(&mut db, root.path(), false, Some("v1"))?;
+        assert_eq!(version(&db)?, 4);
+        assert_eq!(review::watermarks(&db)?, (0, 0));
+        assert_eq!(seq(&db)?, 5);
+        for table in [
+            "assets",
+            "decisions",
+            "analysis_groups",
+            "publish_targets",
+            "ai_trials",
+            "ai_requests",
+        ] {
+            assert!(!db.prepare(&format!("SELECT 1 FROM {table}"))?.exists([])?);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn migration_failure_preserves_evidence_and_future_database_is_rejected() -> Result<()> {
         let a = tempdir()?;
         let b = tempdir()?;
@@ -644,6 +847,8 @@ mod tests {
         c.conn.pragma_update(None, "user_version", 1)?;
         drop(c);
         assert!(Catalog::open(a.path(), b.path()).is_err());
+        let plan = Catalog::probe_upgrade(a.path(), b.path())?.unwrap();
+        assert!(Catalog::open_upgrading(a.path(), b.path(), &plan.digest).is_err());
         assert_eq!(
             fs::read_dir(a.path())?
                 .flatten()

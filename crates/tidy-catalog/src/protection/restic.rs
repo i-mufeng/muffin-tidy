@@ -458,8 +458,11 @@ impl RecoveryCard {
     }
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(
-            self.schema_version == 1
-                && self.tool_version == RESTIC_VERSION
+            match (self.schema_version, self.exposure_seq, self.charge_seq) {
+                (1, None, None) => true,
+                (2, Some(exposures), Some(charges)) => exposures >= 0 && charges >= 0,
+                _ => false,
+            } && self.tool_version == RESTIC_VERSION
                 && self.through_seq >= 0
                 && [
                     self.repo_id.as_str(),
@@ -481,6 +484,8 @@ impl RecoveryCard {
         ensure!(
             snapshot.generation_id == self.generation_id
                 && snapshot.through_seq == self.through_seq
+                && snapshot.exposure_seq == self.exposure_seq.unwrap_or_default()
+                && snapshot.charge_seq == self.charge_seq.unwrap_or_default()
                 && snapshot.files as u64 == self.files,
             "恢复的代次与回执不符"
         );
@@ -507,6 +512,8 @@ impl Repository<'_> {
                 && h["instance_epoch"] == card.instance_epoch
                 && h["generation_id"] == card.generation_id
                 && h["through_seq"] == card.through_seq
+                && h["exposure_seq"] == serde_json::to_value(card.exposure_seq)?
+                && h["charge_seq"] == serde_json::to_value(card.charge_seq)?
                 && h["files"] == card.files,
             "加密清单或库身份不符"
         );

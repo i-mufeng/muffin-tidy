@@ -19,11 +19,13 @@ fn insert(c: &Catalog, key: &str) -> Result<()> {
 
 fn outcome(job: &ProtectionJob) -> ProtectionReceipt {
     let card = RecoveryCard {
-        schema_version: 1,
+        schema_version: 2,
         library_id: job.library_id.clone(),
         instance_epoch: job.epoch.clone(),
         generation_id: job.generation_id.clone(),
         through_seq: job.seq,
+        exposure_seq: Some(job.watermarks.0),
+        charge_seq: Some(job.watermarks.1),
         files: 1,
         repo_id: job.target.repo_id.clone(),
         snapshot_id: crate::digest(job.token.as_bytes()),
@@ -47,6 +49,43 @@ fn outcome(job: &ProtectionJob) -> ProtectionReceipt {
         shared_fault: PackRisk::None,
         verification: job.verify.is_some(),
     }
+}
+
+#[test]
+fn both_review_ledgers_schedule_new_cuts_and_bind_the_recovery_index() -> Result<()> {
+    let root = tempdir()?;
+    let media = tempdir()?;
+    let mut c = Catalog::create(root.path(), media.path())?;
+    insert(&c, "one")?;
+    for step in ["exposure_seq", "charge_seq"] {
+        let job = c.begin_protection("one", true)?.unwrap();
+        let mut receipt = outcome(&job);
+        let card = receipt.card.as_mut().unwrap();
+        card.files = 0;
+        let scratch = tempdir()?;
+        card.write_index(scratch.path())?;
+        card.validate()?;
+        let mut changed = card.clone();
+        changed.charge_seq = Some(55);
+        assert!(changed.validate().is_err());
+        let mut legacy = card.clone();
+        legacy.schema_version = 1;
+        legacy.charge_seq = None;
+        legacy.exposure_seq = None;
+        legacy.write_index(tempdir()?.path())?;
+        legacy.validate()?;
+        assert!(!serde_json::to_string(&legacy)?.contains("charge_seq"));
+        let covered = c.finish_protection(receipt)?;
+        assert!(!covered.pending_changes);
+        assert!(!due(&covered, covered.next_due));
+        c.conn
+            .execute(&format!("UPDATE ai_clear_history SET {step}={step}+1"), [])?;
+        let changed = c.protection_target("one")?;
+        assert_eq!(c.change_seq()?, 0);
+        assert!(changed.pending_changes);
+        assert!(due(&changed, changed.next_due));
+    }
+    Ok(())
 }
 
 #[test]

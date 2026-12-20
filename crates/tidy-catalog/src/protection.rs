@@ -1,6 +1,8 @@
 //! Independent Restic repositories. A scheduled run holds the writer only for
 //! the SQLite cut and the fenced result transaction, never for network I/O.
-use crate::{Catalog, DATABASE, db_backup, id, identity, recovery::finish_generation, safe_path};
+use crate::{
+    Catalog, DATABASE, db_backup, id, identity, recovery::finish_generation, review, safe_path,
+};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -80,6 +82,11 @@ pub struct RecoveryCard {
     pub instance_epoch: String,
     pub generation_id: String,
     pub through_seq: i64,
+    // Absent in card v1; omitting them keeps the authenticated v1 bytes identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_seq: Option<i64>,
     pub files: u64,
     pub repo_id: String,
     pub snapshot_id: String,
@@ -120,6 +127,7 @@ pub struct TargetStatus {
     pub independent: bool,
     pub pending_files: u64,
     pub pending_decisions: u64,
+    pub pending_changes: bool,
     pub last_verified: Option<i64>,
     pub latest: Option<RecoveryCard>,
     pub history: Vec<GenerationStatus>,
@@ -370,6 +378,11 @@ impl Catalog {
             params![independent, target_id],
             |r| r.get(0),
         )?;
+        let (exposure_seq, charge_seq) = review::watermarks(&self.conn)?;
+        let pending_changes = through != self.change_seq()?
+            || latest.as_ref().is_none_or(|s| {
+                s.exposure_seq != Some(exposure_seq) || s.charge_seq != Some(charge_seq)
+            });
         Ok(TargetStatus {
             target_id: target_id.into(),
             destination,
@@ -384,6 +397,7 @@ impl Catalog {
             independent,
             pending_files,
             pending_decisions,
+            pending_changes,
             last_verified,
             latest,
             history,
@@ -514,6 +528,7 @@ pub struct ProtectionJob {
     media_stamp: String,
     generation_id: String,
     seq: i64,
+    watermarks: (i64, i64),
     cut: Option<Scratch>,
     workspace: Scratch,
     budget: Budget,
@@ -619,7 +634,11 @@ impl ProtectionJob {
             let cut = self.cut.take().context("缺少一致副本")?;
             let snapshot =
                 finish_generation(cut.checked()?, &self.media, self.generation_id.clone())?;
-            ensure!(snapshot.through_seq == self.seq, "快照修订已变化");
+            ensure!(
+                snapshot.through_seq == self.seq
+                    && (snapshot.exposure_seq, snapshot.charge_seq) == self.watermarks,
+                "快照修订或账本水位已变化"
+            );
             self.validate()?;
             out.failure = Some("write");
             repo.matches(&self.target.repo_id)?;
@@ -633,11 +652,13 @@ impl ProtectionJob {
             out.failure = Some("listing");
             repo.inspect(&snapshot_id, false, Some(cut.checked()?))?;
             let mut card = RecoveryCard {
-                schema_version: 1,
+                schema_version: 2,
                 library_id: self.library_id.clone(),
                 instance_epoch: self.epoch.clone(),
                 generation_id: self.generation_id.clone(),
                 through_seq: self.seq,
+                exposure_seq: Some(snapshot.exposure_seq),
+                charge_seq: Some(snapshot.charge_seq),
                 files: snapshot.files as u64,
                 repo_id: self.target.repo_id.clone(),
                 snapshot_id,
@@ -685,7 +706,10 @@ impl ProtectionJob {
 }
 
 fn due(target: &TargetStatus, time: i64) -> bool {
-    target.settings.interval_hours > 0 && target.next_due <= time && target.state != "running"
+    target.settings.interval_hours > 0
+        && target.next_due <= time
+        && target.state != "running"
+        && (target.pending_changes || target.latest.is_none() || target.state != "verified")
 }
 fn retry_delay(attempts: u32) -> i64 {
     (60_i64 << attempts.saturating_sub(1).min(11)).min(86400)
@@ -784,6 +808,7 @@ impl Catalog {
         let token = workspace.token()?;
         let stamp = stamp(&self.conn, &target.target_id)?;
         let media_stamp = identity(&self.media)?;
+        let watermarks = review::watermarks(&self.conn)?;
         target.history.clear();
         let tx = self.conn.transaction()?;
         ensure!(tx.execute("UPDATE protection_targets SET active_job=?,last_attempt=?,state='running',failure=NULL
@@ -808,6 +833,7 @@ impl Catalog {
             media_stamp,
             generation_id,
             seq,
+            watermarks,
             cut: None,
             workspace,
             budget,

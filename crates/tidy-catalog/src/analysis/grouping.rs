@@ -95,9 +95,9 @@ impl Scene {
     }
 }
 
-struct Row {
-    card: Suggestion,
-    scene: Option<Scene>,
+pub(super) struct Row {
+    pub card: Suggestion,
+    pub scene: Option<Scene>,
 }
 
 impl Row {
@@ -134,10 +134,10 @@ impl Row {
 }
 
 #[derive(Default)]
-struct Group {
+pub(super) struct Group {
     key: Option<String>,
-    pin: Option<String>,
-    indices: Vec<usize>,
+    pub pin: Option<String>,
+    pub indices: Vec<usize>,
 }
 impl Group {
     fn automatic(i: usize) -> Self {
@@ -146,21 +146,24 @@ impl Group {
             ..Self::default()
         }
     }
-    fn assemble(self, rows: &[Row]) -> Result<SimilarityGroup> {
+    pub fn identity(&self, rows: &[Row]) -> Result<String> {
+        if let Some(key) = &self.key {
+            return Ok(key.clone());
+        }
+        let mut versions = self
+            .indices
+            .iter()
+            .map(|&i| (&rows[i].card.asset.asset_id, rows[i].card.asset.asset_rev))
+            .collect::<Vec<_>>();
+        versions.sort_unstable();
+        Ok(digest(&serde_json::to_vec(&versions)?))
+    }
+    pub fn assemble(self, rows: &[Row]) -> Result<SimilarityGroup> {
         let manual = self.key.is_some();
+        let key = self.identity(rows)?;
         let id = |i: usize| &rows[i].card.asset.asset_id;
         let mut indices = self.indices;
         let anchor = indices[0];
-        let key = if let Some(key) = self.key {
-            key
-        } else {
-            let mut versions = indices
-                .iter()
-                .map(|&i| (id(i), rows[i].card.asset.asset_rev))
-                .collect::<Vec<_>>();
-            versions.sort_unstable();
-            digest(&serde_json::to_vec(&versions)?)
-        };
         indices.sort_by(|&a, &b| {
             let x = &rows[a].card;
             let y = &rows[b].card;
@@ -229,7 +232,7 @@ fn rank_paths(conn: &Connection, rows: &mut [Row]) -> Result<()> {
     Ok(())
 }
 
-fn groups(conn: &Connection, rows: &[Row]) -> Result<Vec<Group>> {
+fn groups(conn: &Connection, rows: &[Row], use_manual: bool) -> Result<Vec<Group>> {
     let mut result = Vec::<Group>::new();
     let mut manual: HashMap<String, usize> = HashMap::new();
     let mut candidates = Vec::new();
@@ -238,11 +241,14 @@ fn groups(conn: &Connection, rows: &[Row]) -> Result<Vec<Group>> {
          WHERE asset_id=? AND asset_rev=?")?;
     for (i, row) in rows.iter().enumerate() {
         let asset = &row.card.asset;
-        let prior: Option<(String, Option<String>)> = stmt
-            .query_row(params![asset.asset_id, asset.asset_rev], |r| {
+        let prior: Option<(String, Option<String>)> = if use_manual {
+            stmt.query_row(params![asset.asset_id, asset.asset_rev], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
-            .optional()?;
+            .optional()?
+        } else {
+            None
+        };
         if let Some((key, pin)) = prior {
             let index = manual.entry(key.clone()).or_insert_with(|| {
                 result.push(Group {
@@ -290,6 +296,24 @@ fn groups(conn: &Connection, rows: &[Row]) -> Result<Vec<Group>> {
     Ok(result)
 }
 
+/// Group once using the existing rules. An independent trial must not consume
+/// human merges or pins, even if the reviewer edited these before labelling.
+pub(super) fn group_rows(
+    conn: &Connection,
+    assets: Vec<Asset>,
+    profile: &Profile,
+    weights: Option<[f64; 3]>,
+    use_manual: bool,
+) -> Result<(Vec<Row>, Vec<Group>)> {
+    let mut rows = assets
+        .into_iter()
+        .map(|asset| Row::new(conn, asset, profile, weights))
+        .collect::<Result<Vec<_>>>()?;
+    rank_paths(conn, &mut rows)?;
+    let groups = groups(conn, &rows, use_manual)?;
+    Ok((rows, groups))
+}
+
 impl Catalog {
     /// Apply the global filter before grouping; pagination counts groups, never
     /// splitting one across pages. This leaves the standard gallery untouched.
@@ -299,14 +323,8 @@ impl Catalog {
         ensure!((1..=256).contains(&query.limit), "页长应为 1–256");
         let tx = self.conn.unchecked_transaction()?;
         let (evaluation, weights) = ranking::model(&tx, profile)?;
-        let mut rows = self
-            .matching(query)?
-            .into_iter()
-            .map(|asset| Row::new(&tx, asset, profile, weights))
-            .collect::<Result<Vec<_>>>()?;
+        let (rows, groups) = group_rows(&tx, self.matching(query)?, profile, weights, true)?;
         let analyzed = rows.iter().filter(|r| r.card.score.is_some()).count();
-        rank_paths(&tx, &mut rows)?;
-        let groups = groups(&tx, &rows)?;
         let total = groups.len();
         let groups = groups
             .into_iter()
@@ -323,6 +341,13 @@ impl Catalog {
             groups,
             evaluation,
         };
+        trials::reveal(
+            &tx,
+            result
+                .groups
+                .iter()
+                .flat_map(|g| g.members.iter().map(|m| &m.asset)),
+        )?;
         tx.commit()?;
         Ok(result)
     }
