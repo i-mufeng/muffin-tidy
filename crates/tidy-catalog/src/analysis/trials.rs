@@ -693,17 +693,31 @@ impl Catalog {
 
     /// Freeze once on the first successful semantic evaluation. P8's baseline
     /// remains readable independently. No manual groups, pins or swaps are
-    /// used by any arm. The host validates the original and cache generation
-    /// and serializes the final commit with cancellation and provider changes.
+    /// used by any arm. The host validates originals and the cache generation
+    /// and serializes the final commit with provider changes.
     pub fn trial_comparison(
         &mut self,
         key: &str,
         features: &semantic::Features,
     ) -> Result<semantic::Comparison> {
+        self.trial_comparison_cancellable(key, features, || Ok(()))
+    }
+
+    /// Check cancellation during evaluation and again after staging all writes.
+    /// An error through the final check rolls back the entire freeze, including
+    /// any new baseline and the sequence increment. Commit then runs to completion.
+    pub fn trial_comparison_cancellable(
+        &mut self,
+        key: &str,
+        features: &semantic::Features,
+        mut live: impl FnMut() -> Result<()>,
+    ) -> Result<semantic::Comparison> {
         use semantic::{Comparison, Strategy, compressed, diversify, still_id};
+        live()?;
         self.check_roots()?;
         let tx = self.conn.transaction()?;
         let (t, saved) = checked_comparison(&tx, key)?;
+        live()?;
         if let Some(saved) = saved {
             return Ok(saved);
         }
@@ -711,6 +725,7 @@ impl Catalog {
         let profile = Profile::default();
         let (state, weights) = ranking::model(&tx, &profile)?;
         let original = comparison_views(&tx, &t, None)?;
+        live()?;
         let current = if weights.is_some() {
             comparison_views(&tx, &t, weights)?
         } else {
@@ -722,6 +737,7 @@ impl Catalog {
         let mut semantic_groups = 0;
         let mut fallback_groups = 0;
         for (a, b) in quality.iter_mut().zip(&mut explore) {
+            live()?;
             if !compressed(a) {
                 continue;
             }
@@ -749,7 +765,8 @@ impl Catalog {
             "没有语义特征完整且已评分成员超过四张的算法组，尚未冻结对照"
         );
         let refs = references(&tx, &t)?;
-        let metrics = |views: &[shortlist::CandidateGroup]| {
+        let mut metrics = |views: &[shortlist::CandidateGroup]| {
+            live()?;
             evaluation::evaluate(&refs, &shortlist::predictions(views))
         };
         let result = Comparison {
@@ -764,6 +781,7 @@ impl Catalog {
             quality_pool: metrics(&quality)?,
             explore_last: metrics(&explore)?,
         };
+        live()?;
         if t.state == "sealed" {
             freeze_baseline(&tx, key, &result.baseline)?;
         }
@@ -776,6 +794,7 @@ impl Catalog {
             ],
         )?;
         bump(&tx)?;
+        live()?;
         tx.commit()?;
         Ok(result)
     }

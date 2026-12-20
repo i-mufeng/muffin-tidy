@@ -546,6 +546,51 @@ fn semantic_event(
 }
 
 #[test]
+fn cancelling_semantic_comparison_even_at_commit_preserves_a_retryable_trial() -> Result<()> {
+    for consumed in [false, true] {
+        let (_temp, mut c) = library()?;
+        let mut features = Default::default();
+        let assets = semantic_event(&mut c, "cancel", &mut features)?;
+        let trial = open(&mut c, "dev", &[&assets])?;
+        let key = trial.trial_id.clone();
+        c.trial_choice(&id(), &label(&trial, 0, "choose"))?;
+        if consumed {
+            c.trial_report(&key, &Profile::default())?;
+        }
+        let before = c.change_seq()?;
+        let state = if consumed { "consumed" } else { "sealed" };
+        // Three setup checks, one algorithm group, four arms, pre-write
+        // and pre-commit. The last cancellation comes after both INSERTs
+        // (if the baseline is new) and the change_seq increment.
+        let checkpoints = 10;
+        for stop in 1..=checkpoints {
+            let mut checks = 0;
+            let result = c.trial_comparison_cancellable(&key, &features, || {
+                checks += 1;
+                anyhow::ensure!(checks != stop, "cancelled");
+                Ok(())
+            });
+            assert_eq!(result.unwrap_err().to_string(), "cancelled");
+            assert_eq!(checks, stop);
+            assert_eq!(c.change_seq()?, before);
+            assert!(c.saved_comparison(&key)?.is_none());
+            assert_eq!(c.trial_list()?[0].state, state);
+        }
+        let mut checks = 0;
+        let result = c.trial_comparison_cancellable(&key, &features, || {
+            checks += 1;
+            Ok(())
+        })?;
+        assert_eq!(checks, checkpoints);
+        assert_eq!(c.change_seq()?, before + 1);
+        assert!(c.saved_comparison(&key)?.is_some());
+        assert_eq!(c.trial_report(&key, &Profile::default())?, result.baseline);
+        assert_eq!(c.change_seq()?, before + 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn offline_semantic_ablation_uses_the_same_unassisted_frozen_events() -> Result<()> {
     let (_temp, mut c) = library()?;
     let mut features = Default::default();
