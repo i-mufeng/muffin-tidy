@@ -16,7 +16,7 @@ use tidy_core::{
     staging::hash_path,
 };
 
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 const DATABASE: &str = "catalog.sqlite";
 const MARKER: &str = ".muffin-root";
 const HEADER: &str = r#"
@@ -37,9 +37,13 @@ CREATE TABLE generations(generation_id TEXT PRIMARY KEY,instance_epoch TEXT NOT 
 target TEXT NOT NULL,manifest_hash TEXT NOT NULL,verified_at TEXT NOT NULL);
 "#;
 
+pub mod analysis;
 pub mod assets;
 pub mod export;
+pub mod inbox;
 pub mod intake;
+pub mod protection;
+pub mod publish;
 pub mod recovery;
 pub fn directory_identity(path: &Path) -> Result<(PathBuf, String)> {
     let dir = checked_root(path)?;
@@ -346,13 +350,26 @@ fn migrate(conn: &mut Connection, root: &Path, fresh: bool) -> Result<()> {
     }
     let result = (|| -> Result<()> {
         let tx = conn.transaction()?;
-        for sql in [
-            OPERATIONS,
-            intake::SCHEMA,
-            assets::SCHEMA,
-            decisions::SCHEMA,
-        ] {
-            tx.execute_batch(sql)?;
+        if current < 2 {
+            for sql in [
+                OPERATIONS,
+                intake::SCHEMA,
+                assets::SCHEMA,
+                decisions::SCHEMA,
+            ] {
+                tx.execute_batch(sql)?;
+            }
+        }
+        if current < 3 {
+            for sql in [
+                analysis::SCHEMA,
+                protection::SCHEMA,
+                publish::SCHEMA,
+                inbox::SCHEMA,
+                intake::portable::SCHEMA,
+            ] {
+                tx.execute_batch(sql)?;
+            }
         }
         tx.pragma_update(None, "user_version", VERSION)?;
         integrity(&tx)?;
@@ -474,6 +491,8 @@ impl Catalog {
                 .execute("UPDATE library SET last_path=?", [cat.media.to_str()])?;
         }
         cat.recover_imports()?;
+        cat.recover_protection()?;
+        cat.recover_publications()?;
         Ok(cat)
     }
 

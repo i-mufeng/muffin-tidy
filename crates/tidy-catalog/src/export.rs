@@ -280,10 +280,51 @@ fn freeze_group(
     })
 }
 
+#[test]
+fn repository_boundaries_apply_before_source_registration() -> Result<()> {
+    use crate::protection::Destination;
+    let root = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let parent = tempfile::tempdir()?;
+    let mut cat = Catalog::create(root.path(), media.path())?;
+    let base = dunce::canonicalize(parent.path())?;
+    let repo = base.join("repo");
+    let nested = repo.join("files");
+    std::fs::create_dir_all(&nested)?;
+    cat.conn.execute("INSERT INTO protection_targets(target_id,instance_epoch,repo_id,destination,stamp,settings,tool_version,next_due,state)
+        VALUES('target',?,'repo',?,'stamp','{}','0.20.0',0,'ready')",rusqlite::params![cat.epoch, serde_json::to_string(&Destination::Disk(repo.clone()))?])?;
+    for path in [&base, &repo, &nested] {
+        assert!(cat.destination(path).is_err());
+        assert!(cat.inbox(path).is_err());
+        assert!(
+            cat.inventory_source(&crate::id(), path, &Default::default())
+                .is_err()
+        );
+    }
+    assert!(cat.batches()?.is_empty());
+    let sibling = base.join("inbox");
+    std::fs::create_dir(&sibling)?;
+    assert!(cat.inbox(&sibling)?.rows.is_empty());
+    Ok(())
+}
+
 impl Catalog {
-    pub(crate) fn destination(&self, target: &Path) -> Result<PathBuf> {
+    pub(crate) fn outside_repositories(&self, path: &Path) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT destination FROM protection_targets")?;
+        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            if let crate::protection::Destination::Disk(repo) = serde_json::from_str(&row?)? {
+                ensure!(independent(path, &repo), "所选目录与已登记的备份仓库重叠");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn destination(&self, target: &Path) -> Result<PathBuf> {
         self.check_roots()?;
         let target = checked_root(target)?;
+        self.outside_repositories(&target)?;
         ensure!(
             independent(&target, &self.root) && independent(&target, &self.media),
             "目标与图库重叠"

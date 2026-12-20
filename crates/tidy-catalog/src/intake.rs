@@ -18,6 +18,7 @@ mod faults;
 mod identity;
 mod journal;
 use identity::{directory_id, fingerprint, stamp_ms};
+pub use journal::portable;
 
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE imports(
@@ -75,6 +76,8 @@ pub struct Inventory {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ImportReport {
     pub batch_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     pub state: String,
     pub copied: u64,
     pub reused: u64,
@@ -123,6 +126,7 @@ impl Source {
                     && Path::new("/private").join(relative) == path
             });
         ensure!(direct, "来源不能是符号链接或重定向路径");
+        cat.outside_repositories(&path)?;
         ensure!(
             independent(&path, &cat.root) && independent(&path, &cat.media),
             "来源与受管目录重叠"
@@ -232,6 +236,17 @@ impl Catalog {
             "UPDATE imports SET state='running' WHERE batch_id=?",
             [&job.batch_id],
         )?;
+        // One transaction starts the new phone job and retires every old
+        // content match. Otherwise a crash between two matched files would
+        // let startup recovery fill in a success for an unfinished recheck.
+        if kind == "import" && batch.is_some() {
+            tx.execute(
+                "UPDATE portable_items SET callback='checking',detail=NULL WHERE item_id IN (
+                SELECT item_id FROM import_items WHERE batch_id=? AND file_id IS NOT NULL
+            )",
+                [&job.batch_id],
+            )?;
+        }
         let fence = tx.query_row(
             "UPDATE jobs SET state='running',fence=fence+1,attempt=attempt+1,
             lease_until=unixepoch()+300 WHERE job_id=? RETURNING fence",
@@ -402,10 +417,13 @@ impl Catalog {
         self.conn.query_row("SELECT i.state,i.enumeration_state,
             COUNT(*) FILTER(WHERE t.outcome='copied'),COUNT(*) FILTER(WHERE t.outcome='reused'),
             COUNT(*) FILTER(WHERE t.outcome='candidate'),COUNT(*) FILTER(WHERE t.outcome='excluded'),
-            COUNT(*) FILTER(WHERE t.outcome='error') FROM imports i LEFT JOIN import_items t USING(batch_id)
+            COUNT(*) FILTER(WHERE t.outcome='error'),
+            CASE WHEN EXISTS(SELECT 1 FROM inbox_batches x WHERE x.batch_id=i.batch_id) THEN 'inbox'
+                 WHEN EXISTS(SELECT 1 FROM portable_batches x WHERE x.batch_id=i.batch_id) THEN 'portable' END
+            FROM imports i LEFT JOIN import_items t USING(batch_id)
             WHERE i.batch_id=? GROUP BY i.batch_id",[batch_id],|r|Ok(ImportReport{
                 batch_id:batch_id.to_owned(),state:r.get(0)?,enumeration_complete:r.get::<_,String>(1)?=="complete",
-                copied:r.get(2)?,reused:r.get(3)?,pending:r.get(4)?,excluded:r.get(5)?,errors:r.get(6)?
+                copied:r.get(2)?,reused:r.get(3)?,pending:r.get(4)?,excluded:r.get(5)?,errors:r.get(6)?,origin:r.get(7)?
             })).context("找不到接收批次")
     }
     pub fn batches(&self) -> Result<Vec<ImportReport>> {
@@ -418,7 +436,15 @@ impl Catalog {
     }
 }
 
-fn enough_space(bytes: u64, count: u64, media_free: u64, index_free: u64) -> bool {
+/// Read the same handle metadata as the copy journal, including on resume.
+pub(crate) fn inbox_file(path: &Path, bytes: u64) -> Result<(fs::File, String, Option<i64>)> {
+    let file = identity::open_source(path)?;
+    let key = fingerprint(&file, bytes)?;
+    let modified = file.metadata()?.modified().ok().and_then(stamp_ms);
+    Ok((file, key, modified))
+}
+
+pub(crate) fn enough_space(bytes: u64, count: u64, media_free: u64, index_free: u64) -> bool {
     let reserve = 1_048_576u64.saturating_add(count.saturating_mul(4096));
     bytes.saturating_add(reserve) <= media_free && index_free >= reserve
 }

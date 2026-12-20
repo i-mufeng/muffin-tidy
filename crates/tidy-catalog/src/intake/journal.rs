@@ -1,6 +1,7 @@
 //! Per-member durable intent. A hard link publishes a verified, same-volume
 //! stage without replacing any existing directory entry. Its identity survives
 //! a crash between publication and the SQLite receipt.
+pub mod portable;
 use super::*;
 use anyhow::bail;
 use identity::{attributes, open_source, stage_id};
@@ -179,6 +180,20 @@ impl Catalog {
         self.start_import_with(op, batch, source, |_| true)
     }
     pub fn start_import_with(
+        &mut self,
+        op: &str,
+        batch: &str,
+        source: &Path,
+        progress: impl FnMut(u64) -> bool,
+    ) -> Result<ImportReport> {
+        self.check_roots()?;
+        ensure!(
+            self.import_report(batch)?.origin.is_none(),
+            "请从设备接收或无线收件箱重新核对专用批次"
+        );
+        self.start_validated_import(op, batch, source, progress)
+    }
+    pub(crate) fn start_validated_import(
         &mut self,
         op: &str,
         batch: &str,
@@ -399,6 +414,7 @@ impl Catalog {
             "读取期间源文件变化"
         );
         let digest = hex::encode(hash.finalize());
+        crate::inbox::check_manifest(&self.conn, &input.item, &digest)?;
         temp.sync_all()?;
         temp.rewind()?;
         ensure!(
@@ -660,6 +676,8 @@ impl Catalog {
         // batch. Retain immutable responses issued before a later retry.
         let finished=self.conn.prepare("SELECT batch_id FROM imports i
             WHERE state IN ('running','blocked','failed','partial') AND enumeration_state='complete'
+              AND NOT EXISTS(SELECT 1 FROM portable_items p JOIN import_items t USING(item_id)
+                WHERE t.batch_id=i.batch_id AND p.callback NOT IN ('received','matched','excluded'))
               AND EXISTS(SELECT 1 FROM import_items WHERE batch_id=i.batch_id AND outcome IN ('copied','reused'))
               AND NOT EXISTS(SELECT 1 FROM import_items WHERE batch_id=i.batch_id AND outcome IN ('candidate','error'))")?
             .query_map([],|r|r.get::<_,String>(0))?

@@ -43,3 +43,19 @@ mtidy-library restore BACKUP DIGEST OTHER_INDEX OTHER_MEDIA --json-only
 常规核验要求 `bootstrap.json`、`catalog.sqlite`、`library.jsonl` 和清单中的全部原件同时有效，恢复时按已核对的 JSONL 重建业务数据。仅数据库损坏或丢失时可用 `--json-only`。两条路径均要求可信的外部摘要，保留原库 ID、来源、历史版本、决定和评分，生成新实例和根标识。旧任务、导出计划、撤销指针与备份进度不会生效。恢复中断时保留现场，换新空目录重试，通过内容与状态对账后重新备份。恢复或异地回读取证前始终保留原始来源。
 
 设置 `MTIDY_SECOND_DISK_TEST` 指向另一块盘的可写测试目录后，运行 `cargo test --locked -p tidy-catalog --test offline -- --nocapture`，可在该目录下自动创建临时快照并验证恢复。测试只操作自建的临时子目录。
+
+## 图库格式 v3
+
+从 v2 首次打开时会在索引目录写入升级前的 SQLite 副本并在事务内升级。升级前仍应在独立磁盘封代并保留摘要。旧程序不能打开已经升级的库。回退时使用旧程序在新的空目录恢复升级前快照，保留升级后的库以核对期间新增的文件和决定。v3 可以核验并还原 v2 快照。
+
+下列能力通过 Rust 库和桌面端提供，原有 `mtidy` 和 `mtidy-library` 命令行参数不变。
+
+| 模块 | 行为和限制 |
+| --- | --- |
+| [publish](src/publish.rs) | 仅执行经过计划、确认并仍然有效的精选子集。核对绑定、成员、版本、摘要及回执。网络传输、凭据和允许的类型由原生适配器提供。恢复后保留历史，旧授权失效 |
+| [analysis](src/analysis.rs) | 为静图生成可重建的本地建议，人工覆盖、偏好记录进入快照。盲评按事件与训练隔离，启用候选模型需另行确认 |
+| [protection](src/protection.rs) | 按目的地冻结、加密、回读并验证独立代次。Restic 0.20.0 由宿主显式提供。离线恢复需要另存引导、摘要及密钥。远端可读性和物理盘独立性各自核验 |
+| [inbox](src/inbox.rs) | 仅按本次授权检查同步目录，核验完成清单、文件集合及逐件内容后登记批次回执 |
+| [intake::portable](src/intake/journal/portable.rs) | 记录设备枚举及逐项接收结果。重连重新授权，保留所有来源。设备回调不能替代手机端原件核验 |
+
+可运行 `cargo test --locked -p tidy-catalog --all-targets` 复测模拟传输、重启、迁移、回执重放和 JSONL 恢复。涉及独立物理盘或本地隔离 HTTPS 服务的测试单列，缺少对应环境时不会报告外部目标已验证。备份中包含私密的来源及目标信息，请保护整个备份目录。

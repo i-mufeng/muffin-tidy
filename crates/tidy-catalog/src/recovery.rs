@@ -29,6 +29,30 @@ const TABLES: &[&str] = &[
     "decision_events",
     "view_state",
 ];
+const V3_TABLES: &[&str] = &[
+    "inbox_batches",
+    "inbox_entries",
+    "portable_batches",
+    "portable_items",
+    "analysis_groups",
+    "analysis_members",
+    "analysis_feedback",
+    "analysis_preferences",
+    "publish_targets",
+    "publish_plans",
+    "publish_items",
+    "publish_members",
+    "publish_attempts",
+    "publish_mappings",
+];
+fn tables(head: &Header) -> impl Iterator<Item = &'static str> {
+    TABLES.iter().copied().chain(
+        V3_TABLES
+            .iter()
+            .copied()
+            .filter(move |_| head.schema_version >= 3),
+    )
+}
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
 pub struct Snapshot {
@@ -73,7 +97,7 @@ fn header(conn: &Connection, generation_id: String) -> Result<Header> {
 fn write_manifest(conn: &Connection, head: &Header, mut out: impl Write) -> Result<()> {
     serde_json::to_writer(&mut out, head)?;
     out.write_all(b"\n")?;
-    for &table in TABLES {
+    for table in tables(head) {
         let mut stmt = conn.prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))?;
         let names: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
         let mut rows = stmt.query([])?;
@@ -108,7 +132,7 @@ fn read_manifest(conn: &Connection, path: &Path, head: &Header) -> Result<()> {
     ensure!(first == *head, "清单不属于本代");
     // Only the schema compiled into this binary may supply SQL identifiers.
     let mut statements = std::collections::HashMap::new();
-    for &table in TABLES {
+    for table in tables(head) {
         let query = conn.prepare(&format!("SELECT * FROM {table} LIMIT 0"))?;
         let names: Vec<String> = query.column_names().into_iter().map(String::from).collect();
         let placeholders = vec!["?"; names.len()].join(",");
@@ -154,7 +178,8 @@ fn db_at(dir: &Path) -> Result<Connection> {
         Connection::open_with_flags(safe_path(dir, DATABASE)?, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
     ensure!(
-        conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == VERSION,
+        (2..=VERSION)
+            .contains(&conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?),
         "未知快照版本"
     );
     integrity(&conn)?;
@@ -234,7 +259,10 @@ fn validate_manifest(db: &Connection, boot: &Bootstrap) -> Result<()> {
     integrity(db)?;
     let head = &boot.header;
     ensure!(
-        header(db, head.generation_id.clone())? == *head,
+        Header {
+            schema_version: head.schema_version,
+            ..header(db, head.generation_id.clone())?
+        } == *head,
         "快照身份或修订不一致"
     );
     ensure!(!db.prepare("SELECT 1 FROM assets a LEFT JOIN asset_versions v ON a.asset_id=v.asset_id AND a.current_rev=v.asset_rev
@@ -258,7 +286,7 @@ fn verify(dir: &Path, trusted: &str, json_only: bool) -> Result<(Snapshot, Boots
     let boot: Bootstrap = serde_json::from_slice(&raw)?;
     let h = &boot.header;
     ensure!(
-        h.schema_version == VERSION && h.through_seq >= 0,
+        (2..=VERSION).contains(&h.schema_version) && h.through_seq >= 0,
         "未知快照格式或序号"
     );
     let manifest = safe_path(&dir, MANIFEST)?;
@@ -280,7 +308,13 @@ fn verify(dir: &Path, trusted: &str, json_only: bool) -> Result<(Snapshot, Boots
             file_hash(&safe_path(&dir, DATABASE)?)? == boot.sqlite_sha256,
             "数据库副本损坏，可单独尝试 JSONL 恢复"
         );
-        db_at(&dir)?
+        let db = db_at(&dir)?;
+        ensure!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?
+                == h.schema_version,
+            "快照模式版本不一致"
+        );
+        db
     };
     validate_manifest(&db, &boot)?;
     let mut expected = HashSet::new();
@@ -367,32 +401,9 @@ impl Catalog {
         }
         self.destination(&dir)?;
         empty(&dir)?;
-        let stamp = identity(&dir)?;
-        let database = safe_path(&dir, DATABASE)?;
-        db_backup(&self.conn, &database)?;
-        let db = db_at(&dir)?;
-        let h = header(&db, id())?;
-        let manifest = safe_path(&dir, MANIFEST)?;
-        let output = File::create_new(&manifest)?;
-        write_manifest(&db, &h, BufWriter::new(&output))?;
-        output.sync_all()?;
-        drop(output);
-        for item in objects(&db, &h)? {
-            self.check_roots()?;
-            item.copy(&self.media, &dir, &stamp)?;
-        }
-        let boot = Bootstrap {
-            header: h,
-            sqlite_sha256: file_hash(&database)?,
-            jsonl_sha256: file_hash(&manifest)?,
-        };
-        let raw = serde_json::to_vec_pretty(&boot)?;
-        let mut index = File::create_new(safe_path(&dir, INDEX)?)?;
-        index.write_all(&raw)?;
-        index.sync_all()?;
-        let snapshot = Self::verify_snapshot(&dir, &digest(&raw))?;
+        db_backup(&self.conn, &safe_path(&dir, DATABASE)?)?;
+        let snapshot = finish_generation(&dir, &self.media, id())?;
         self.check_roots()?;
-        ensure!(identity(&dir)? == stamp, "目标已换卷");
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO generations VALUES (?,?,?,?,?,CURRENT_TIMESTAMP)",
@@ -460,6 +471,7 @@ impl Catalog {
             [snap.through_seq],
         )?;
         intake::reset_after_restore(&tx)?;
+        publish::reset_after_restore(&tx)?;
         tx.execute(
             "UPDATE view_state SET settings=json_set(settings,'$.undo_id',null)",
             [],
@@ -470,4 +482,100 @@ impl Catalog {
         cat.check_roots()?;
         Ok(cat)
     }
+}
+
+pub(crate) fn finish_generation(
+    dir: &Path,
+    media: &Path,
+    generation_id: String,
+) -> Result<Snapshot> {
+    let media_stamp = identity(media)?;
+    let stamp = identity(dir)?;
+    let database = safe_path(dir, DATABASE)?;
+
+    let db = db_at(dir)?;
+    let h = header(&db, generation_id)?;
+    let manifest = safe_path(dir, MANIFEST)?;
+    let output = File::create_new(&manifest)?;
+    write_manifest(&db, &h, BufWriter::new(&output))?;
+    output.sync_all()?;
+    drop(output);
+    for item in objects(&db, &h)? {
+        ensure!(identity(media)? == media_stamp, "封代期间原片盘已变化");
+        item.copy(media, dir, &stamp)?;
+    }
+    let boot = Bootstrap {
+        header: h,
+        sqlite_sha256: file_hash(&database)?,
+        jsonl_sha256: file_hash(&manifest)?,
+    };
+    let raw = serde_json::to_vec_pretty(&boot)?;
+    let mut index = File::create_new(safe_path(dir, INDEX)?)?;
+    index.write_all(&raw)?;
+    index.sync_all()?;
+    let snapshot = Catalog::verify_snapshot(dir, &digest(&raw))?;
+
+    ensure!(identity(dir)? == stamp, "目标已换卷");
+
+    Ok(snapshot)
+}
+
+#[test]
+fn previous_generation_is_readable_before_and_after_migration() -> Result<()> {
+    let backup = tempfile::tempdir()?;
+    let legacy = tempfile::tempdir()?;
+    let mut conn = Connection::open_in_memory()?;
+    for sql in [
+        HEADER,
+        OPERATIONS,
+        intake::SCHEMA,
+        assets::SCHEMA,
+        decisions::SCHEMA,
+    ] {
+        conn.execute_batch(sql)?;
+    }
+    conn.pragma_update(None, "user_version", 2)?;
+    let library_id = id();
+    conn.execute(
+        "INSERT INTO library VALUES (1,?,?,7,?, 'offline','offline','')",
+        params![library_id, id(), id()],
+    )?;
+    let old = Header {
+        schema_version: 2,
+        ..header(&conn, id())?
+    };
+    let path = backup.path();
+    let sql = path.join(DATABASE);
+    let manifest = path.join(MANIFEST);
+    db_backup(&conn, &sql)?;
+    write_manifest(&conn, &old, File::create_new(&manifest)?)?;
+    let raw = serde_json::to_vec_pretty(&Bootstrap {
+        header: old,
+        sqlite_sha256: file_hash(&sql)?,
+        jsonl_sha256: file_hash(&manifest)?,
+    })?;
+    fs::write(path.join(INDEX), &raw)?;
+    let trusted = digest(&raw);
+    Catalog::verify_snapshot(path, &trusted)?;
+    migrate(&mut conn, legacy.path(), false)?;
+    assert!(fs::read_dir(legacy.path())?.any(|entry| {
+        entry.is_ok_and(|e| e.file_name().to_string_lossy().ends_with("-before.sqlite"))
+    }));
+    assert_eq!(seq(&conn)?, 7);
+    for json_only in [false, true] {
+        let root = tempfile::tempdir()?;
+        let media = tempfile::tempdir()?;
+        let mut cat = Catalog::restore(path, &trusted, root.path(), media.path(), json_only)?;
+        assert_eq!(cat.library_id(), library_id);
+        assert_eq!(cat.change_seq()?, 7);
+        assert!(cat.publication_targets()?.is_empty());
+        assert!(cat.protection_status()?.is_empty());
+        let next = tempfile::tempdir()?;
+        let current = cat.snapshot(&id(), next.path())?;
+        assert_eq!(
+            Catalog::verify_snapshot(next.path(), &current.digest)?.through_seq,
+            7
+        );
+    }
+    Ok(())
 }
