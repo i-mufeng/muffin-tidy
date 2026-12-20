@@ -63,7 +63,9 @@ fn both_review_ledgers_schedule_new_cuts_and_bind_the_recovery_index() -> Result
         let card = receipt.card.as_mut().unwrap();
         card.files = 0;
         let scratch = tempdir()?;
-        card.write_index(scratch.path())?;
+        // Match the canonical path supplied by a real mounted backup cut.
+        // The runner's temp root may use a short name or a symlink.
+        card.write_index(&dunce::canonicalize(scratch.path())?)?;
         card.validate()?;
         let mut changed = card.clone();
         changed.charge_seq = Some(55);
@@ -72,7 +74,8 @@ fn both_review_ledgers_schedule_new_cuts_and_bind_the_recovery_index() -> Result
         legacy.schema_version = 1;
         legacy.charge_seq = None;
         legacy.exposure_seq = None;
-        legacy.write_index(tempdir()?.path())?;
+        let legacy_scratch = tempdir()?;
+        legacy.write_index(&dunce::canonicalize(legacy_scratch.path())?)?;
         legacy.validate()?;
         assert!(!serde_json::to_string(&legacy)?.contains("charge_seq"));
         let covered = c.finish_protection(receipt)?;

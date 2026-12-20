@@ -1,8 +1,9 @@
 //! Exercise v4 at the public and actual CLI boundaries with synthetic data.
+mod common;
 use anyhow::Result;
+use common::tempdir;
 use rusqlite::{Connection, OpenFlags};
 use std::{fs, path::Path, process::Command};
-use tempfile::tempdir;
 use tidy_catalog::{Catalog, UpgradePlan};
 
 type DirectoryState =
