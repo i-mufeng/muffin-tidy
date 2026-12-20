@@ -139,6 +139,8 @@ jobs:
             ConvertTo-Json | Set-Content -LiteralPath "$env:MTIDY_FIXTURE_REPORT/environment.json"
           cargo test --locked -p muffin-tidy -p tidy-core -p tidy-fixtures --all-targets
           if ($LASTEXITCODE) { throw "Host regressions failed" }
+          cargo test --locked -p tidy-catalog --all-targets
+          if ($LASTEXITCODE) { throw "Managed library regressions failed" }
           foreach ($case in 'G01','G02','G03','G04','G05','G07','G08') {
             if (!(Test-Path "$env:MTIDY_FIXTURE_REPORT/$case-cli-0.1.7.json")) { throw "Missing CLI contract $case" }
           }

@@ -71,11 +71,14 @@ pub enum TimeSource {
 }
 
 pub mod copy;
+pub mod delivery;
+pub mod discovery;
 pub mod format;
 pub mod motion;
 pub mod pairing;
 pub mod paths;
 pub mod plan;
+pub mod quicktime;
 pub mod staging;
 pub mod time;
 pub use time::TimeEvidence;

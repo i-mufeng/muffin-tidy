@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/tidy-core", "tests/fixtures/library-v1"]
+members = ["crates/tidy-core", "crates/tidy-catalog", "tests/fixtures/library-v1"]
 resolver = "3"
 
 [package]

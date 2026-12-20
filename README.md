@@ -2,6 +2,8 @@
 
 [中文文档](README_CN.md)
 
+For persistent decisions, managed originals and offline recovery, build the separate [local library tool](crates/tidy-catalog/README.md). The default `mtidy` command continues to work without SQLite.
+
 A cross-platform command-line tool for organizing media files, written in Rust.
 
 Scans source directories for photos and videos, intelligently detects iOS Live Photos and Android Motion Photos, deduplicates by content hash, and copies files into a clean date-based directory structure — **without ever modifying the source**.

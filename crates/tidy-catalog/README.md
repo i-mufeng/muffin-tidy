@@ -1,0 +1,45 @@
+# 本地图库和脱机恢复
+
+`tidy-catalog` 提供桌面端与 `mtidy-library` 共用的本地图库。无需 GPU、网络或 Immich。常规 `mtidy` 命令和发布包保持原有用途，单独构建图库工具。
+
+```sh
+cargo build --locked --release -p tidy-catalog --bin mtidy-library
+cargo test --locked -p tidy-catalog --all-targets
+```
+
+使用 `target/release/mtidy-library`，Windows 追加 `.exe`。先用可丢弃副本试跑。每个操作串行执行，打开桌面图库时先关闭该会话再用命令行访问同一库。
+
+## 接收与筛选
+
+提前创建互不包含的空目录。示例中 `INDEX` 是本机索引目录，`MEDIA` 是受管原片目录，`SOURCE` 是来源的绝对路径。原片卷须支持同卷硬链接和独占锁。保留两个根的隐藏标记，避免将活动数据库放在同步文件夹中。
+
+```text
+mtidy-library init INDEX MEDIA
+mtidy-library inventory INDEX MEDIA SOURCE --operation-id scan-01
+mtidy-library items INDEX MEDIA BATCH_ID 0 100
+mtidy-library receive INDEX MEDIA SOURCE BATCH_ID --operation-id receive-01
+mtidy-library assemble INDEX MEDIA BATCH_ID
+mtidy-library page INDEX MEDIA
+mtidy-library stats INDEX MEDIA
+```
+
+用盘点结果的 `batch_id` 替换 `BATCH_ID`，先核对枚举完整性、候选数、错误、排除项和空间估计。默认排除隐藏和未知项，桌面端可显式勾选接收。所有决定只影响筛选，不会清理来源或原件。盘点或接收不完整时读标准输出中的逐批结果，用 `batches` 和 `items` 定位问题。丢失响应可原样重用操作 ID，修复故障后重试剩余项要换新操作 ID。已复制内容在组装前也能封入快照。
+
+`page` 的可选查询文件是 UTF-8 JSON，例如 `{"filter":"review","sort":"oldest","limit":48,"offset":0}`。用 `confirm INDEX MEDIA review-01 revisions.json` 确认待匹配组或合并，输入是含 `asset_id`、`asset_rev`、`decision_rev` 的对象数组。先核对成员，缺件须先补齐。用 `decide INDEX MEDIA edit-01 changes.json` 提交决定，数组中每项另加 `action`，如 `select`、`reject`、`restore` 或 `rate`（附 `rating`，0–5）。每次处理返回的逐项冲突，再用最新修订。
+
+`plan INDEX MEDIA TARGET request.json --operation-id plan-01` 可预演。例 `{"scope":"selected","representation":"originals","query":{"filter":"all"}}`。全查询用 `all`，跨页指定项用 `checked` 并附同名修订数组。默认建议交付完整组，`primary` 只交付主表示。核对每项映射后执行 `deliver INDEX MEDIA PLAN_ID DIGEST --operation-id export-01`。遇到变化保留已成功项，核对错误后重新预演。非零退出或没有结果时请勿假定已完成。
+
+## 两种脱机恢复路径
+
+```text
+mtidy-library snapshot INDEX MEDIA EMPTY_BACKUP --operation-id snapshot-01
+mtidy-library verify BACKUP DIGEST
+mtidy-library restore BACKUP DIGEST NEW_INDEX NEW_MEDIA
+mtidy-library restore BACKUP DIGEST OTHER_INDEX OTHER_MEDIA --json-only
+```
+
+每代选择另一块物理盘上的独立空目录，单独保管返回的 `digest`、`generation_id` 和所用工具版本。目录里有明文原件、来源路径、SQLite 副本、逐表 JSONL 与引导文件。上云前须另行加密元数据和原件。待封存计数反映本地封代进度，无法证明设备独立、当前仍可读或异地成功。
+
+常规核验要求 `bootstrap.json`、`catalog.sqlite`、`library.jsonl` 和清单中的全部原件同时有效，恢复时按已核对的 JSONL 重建业务数据。仅数据库损坏或丢失时可用 `--json-only`。两条路径均要求可信的外部摘要，保留原库 ID、来源、历史版本、决定和评分，生成新实例和根标识。旧任务、导出计划、撤销指针与备份进度不会生效。恢复中断时保留现场，换新空目录重试，通过内容与状态对账后重新备份。恢复或异地回读取证前始终保留原始来源。
+
+设置 `MTIDY_SECOND_DISK_TEST` 指向另一块盘的可写测试目录后，运行 `cargo test --locked -p tidy-catalog --test offline -- --nocapture`，可在该目录下自动创建临时快照并验证恢复。测试只操作自建的临时子目录。
