@@ -1,11 +1,15 @@
 use super::TimeSource;
 use anyhow::Result;
-use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Local};
 use nom_exif::{EntryValue, ExifTag, MediaParser, MediaSource, TrackInfoTag};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use tidy_core::{
+    Policy, TimeEvidence,
+    motion::apple_identifier,
+    time::{ExifDates, checked_wall},
+};
 
 // Preserve seeking for HEIF/RAW and limit the bytes requested from any one file.
 // A malformed header should fall back to the filesystem timestamp.
@@ -45,31 +49,12 @@ fn read_exif(path: &Path) -> Result<nom_exif::ExifIter> {
     Ok(MediaParser::new().parse(ms)?)
 }
 
-fn parse_exif_dt(value: &EntryValue) -> Option<NaiveDateTime> {
-    value.as_time_components().map(|(dt, _)| dt).or_else(|| {
-        NaiveDateTime::parse_from_str(value.to_string().trim(), "%Y:%m:%d %H:%M:%S").ok()
-    })
-}
-
-// Avoid local-time conversion at chrono's extremes. UTC years 0 and 10000
-// can still cross the local boundary into a valid four-digit year.
-pub(super) fn archive_time(utc: DateTime<Utc>) -> Option<DateTime<Local>> {
-    if !(0..=10000).contains(&utc.naive_utc().year()) {
-        return None;
+fn parse_exif_dt(value: &EntryValue) -> Option<TimeEvidence> {
+    match value {
+        EntryValue::Time(dt) => Some(TimeEvidence::exif(checked_wall(*dt)?, Some(*dt.offset()))),
+        EntryValue::NaiveDateTime(dt) => Some(TimeEvidence::exif(*dt, None)),
+        _ => TimeEvidence::exif_text(&value.to_string()),
     }
-    let local = utc.with_timezone(&Local);
-    (1..=9999).contains(&local.year()).then_some(local)
-}
-
-fn filesystem_time(time: SystemTime) -> Option<DateTime<Local>> {
-    // DateTime::from(SystemTime) can panic on out-of-range filesystem values.
-    let nanos = match time.duration_since(UNIX_EPOCH) {
-        Ok(d) => d.as_nanos() as i128,
-        Err(e) => -(e.duration().as_nanos() as i128),
-    };
-    let seconds = i64::try_from(nanos.div_euclid(1_000_000_000)).ok()?;
-    let fraction = nanos.rem_euclid(1_000_000_000) as u32;
-    archive_time(DateTime::from_timestamp(seconds, fraction)?)
 }
 
 pub fn extract_time(path: &Path) -> Result<(DateTime<Local>, TimeSource)> {
@@ -84,86 +69,60 @@ pub fn extract_time(path: &Path) -> Result<(DateTime<Local>, TimeSource)> {
         Some(tidy_core::MediaType::Vdo)
     );
 
-    if matches!(ext.as_str(), "mov" | "mp4" | "m4v" | "3gp" | "3g2") {
-        if let Some(dt) = super::livephoto::quicktime_time(path) {
-            return Ok((dt, TimeSource::ExifDateTime));
-        }
+    let observed = if matches!(ext.as_str(), "mov" | "mp4" | "m4v" | "3gp" | "3g2") {
+        super::livephoto::quicktime_time(path)
     } else if is_video {
-        if let Ok(r) = try_video_time(path) {
-            return Ok(r);
-        }
-    } else if let Ok(r) = try_image_exif(path) {
-        return Ok(r);
-    }
-
-    // Fallback: filesystem time
-    let meta = std::fs::metadata(path)?;
-    let (stamp, source) = match meta.modified() {
-        Ok(t) => (t, TimeSource::FileModified),
-        Err(_) => (meta.created()?, TimeSource::FileCreated),
+        try_video_time(path).ok()
+    } else {
+        try_image_exif(path).ok()
     };
-    let dt = filesystem_time(stamp)
+    if let Some(date) = observed.and_then(|e| e.legacy_local()) {
+        // v0.1.7 exposes a single log label for all embedded timestamps.
+        return Ok((date, TimeSource::ExifDateTime));
+    }
+
+    let fallback = TimeEvidence::fallback(Policy::Cli017, &std::fs::metadata(path)?)?;
+    let dt = fallback
+        .legacy_local()
         .ok_or_else(|| anyhow::anyhow!("文件时间超出归档年份范围 0001–9999: {}", path.display()))?;
-    Ok((dt, source))
+    Ok((dt, fallback.source))
 }
 
-fn try_image_exif(path: &Path) -> Result<(DateTime<Local>, TimeSource)> {
-    let iter = read_exif(path)?;
-
-    let mut dt_original: Option<NaiveDateTime> = None;
-    let mut dt_digitized: Option<NaiveDateTime> = None;
-
-    for entry in iter {
-        match entry.tag() {
-            Some(ExifTag::DateTimeOriginal) => {
-                if let Some(v) = entry.get_value() {
-                    dt_original = parse_exif_dt(v);
-                }
-            }
-            Some(ExifTag::CreateDate) => {
-                if let Some(v) = entry.get_value() {
-                    dt_digitized = parse_exif_dt(v);
-                }
-            }
-            _ => {}
+fn try_image_exif(path: &Path) -> Result<TimeEvidence> {
+    let mut dates = ExifDates::default();
+    for entry in read_exif(path)? {
+        let original = match entry.tag() {
+            Some(ExifTag::DateTimeOriginal) => true,
+            Some(ExifTag::CreateDate) => false,
+            _ => continue,
+        };
+        if let Some(value) = entry.get_value() {
+            dates.observe(Policy::Cli017, original, parse_exif_dt(value));
         }
     }
-
-    if let Some(dt) = dt_original.or(dt_digitized) {
-        anyhow::ensure!((1..=9999).contains(&dt.year()), "EXIF 年份超出范围");
-        let local = Local
-            .from_local_datetime(&dt)
-            .earliest()
-            .ok_or_else(|| anyhow::anyhow!("EXIF 本地时间无效"))?;
-        return Ok((local, TimeSource::ExifDateTime));
-    }
-
-    anyhow::bail!("no EXIF datetime found")
+    dates
+        .best()
+        .ok_or_else(|| anyhow::anyhow!("no EXIF datetime found"))
 }
 
-fn try_video_time(path: &Path) -> Result<(DateTime<Local>, TimeSource)> {
+fn try_video_time(path: &Path) -> Result<TimeEvidence> {
     let ms = MediaSource::seekable(MetadataReader::open(path)?)?;
     anyhow::ensure!(ms.has_track(), "无视频轨道");
-    let mut parser = MediaParser::new();
-    let info: nom_exif::TrackInfo = parser.parse(ms)?;
-
-    if let Some(v) = info.get(TrackInfoTag::CreateDate) {
-        let dt = match v {
-            EntryValue::Time(dt) => dt.to_utc(),
-            EntryValue::NaiveDateTime(ndt) => ndt.and_utc(),
-            _ => DateTime::parse_from_rfc3339(&v.to_string())?.to_utc(),
-        };
-        // A zero mvhd timestamp is the QuickTime epoch, not the capture date.
-        if dt.timestamp() != -2_082_844_800 {
-            if let Some(local) = archive_time(dt) {
-                return Ok((local, TimeSource::ExifDateTime));
-            }
-        }
-    }
-    anyhow::bail!("no video creation_time found")
+    let info: nom_exif::TrackInfo = MediaParser::new().parse(ms)?;
+    let value = info
+        .get(TrackInfoTag::CreateDate)
+        .ok_or_else(|| anyhow::anyhow!("no video creation_time found"))?;
+    parse_video_dt(value).ok_or_else(|| anyhow::anyhow!("no video creation_time found"))
 }
 
-use tidy_core::motion::apple_identifier;
+fn parse_video_dt(value: &EntryValue) -> Option<TimeEvidence> {
+    let dt = match value {
+        EntryValue::Time(dt) => *dt,
+        EntryValue::NaiveDateTime(dt) => return TimeEvidence::video_track(*dt, None),
+        _ => DateTime::parse_from_rfc3339(&value.to_string()).ok()?,
+    };
+    TimeEvidence::video_track(checked_wall(dt)?, Some(*dt.offset()))
+}
 
 /// Match the image's Apple asset ID to com.apple.quicktime.content.identifier in its MOV.
 pub fn read_content_identifier(path: &Path) -> Option<String> {
@@ -193,17 +152,11 @@ pub fn read_content_identifier(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
     #[test]
-    fn rejects_out_of_range_timestamps_before_timezone_conversion() {
-        assert!(archive_time(DateTime::<Utc>::MAX_UTC).is_none());
-        assert!(archive_time(DateTime::<Utc>::MIN_UTC).is_none());
-        for year in [0, 1, 9999, 10000] {
-            let stamp = Utc.with_ymd_and_hms(year, 6, 1, 12, 0, 0).unwrap();
-            assert_eq!(archive_time(stamp).is_some(), (1..=9999).contains(&year));
-        }
-        let invalid = UNIX_EPOCH + std::time::Duration::from_secs(253_433_923_200);
-        assert!(filesystem_time(invalid).is_none());
-        let before = UNIX_EPOCH - std::time::Duration::from_millis(750);
-        assert_eq!(filesystem_time(before).unwrap().timestamp_millis(), -750);
+    fn out_of_range_offset_falls_back_without_panicking() {
+        let east = chrono::FixedOffset::east_opt(3600).unwrap();
+        let extreme = EntryValue::Time(DateTime::<chrono::Utc>::MAX_UTC.with_timezone(&east));
+        assert!(parse_exif_dt(&extreme).is_none());
+        assert!(parse_video_dt(&extreme).is_none());
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub fn read_xmp_data(path: &Path) -> (bool, Option<String>) {
 // nom-exif 2.x reads mvhd as version 0 only. Read the versioned fields
 // directly, never loading a moov or mdat payload into memory.
 struct MovieHeader {
+    version: u8,
     created: u64,
     scale: u32,
     duration: u64,
@@ -29,6 +30,7 @@ fn movie_header(file: &mut File, moov: std::ops::Range<u64>) -> Option<MovieHead
         0 => {
             let duration = u32::from_be_bytes(data[16..20].try_into().ok()?);
             Some(MovieHeader {
+                version: 0,
                 created: u32::from_be_bytes(data[4..8].try_into().ok()?) as u64,
                 scale: u32::from_be_bytes(data[12..16].try_into().ok()?),
                 duration: if duration == u32::MAX {
@@ -39,6 +41,7 @@ fn movie_header(file: &mut File, moov: std::ops::Range<u64>) -> Option<MovieHead
             })
         }
         1 => Some(MovieHeader {
+            version: 1,
             created: u64::from_be_bytes(data[4..12].try_into().ok()?),
             scale: u32::from_be_bytes(data[20..24].try_into().ok()?),
             duration: u64::from_be_bytes(data[24..32].try_into().ok()?),
@@ -47,26 +50,20 @@ fn movie_header(file: &mut File, moov: std::ops::Range<u64>) -> Option<MovieHead
     }
 }
 
-pub(super) fn quicktime_time(path: &Path) -> Option<chrono::DateTime<chrono::Local>> {
-    use chrono::DateTime;
+pub(super) fn quicktime_time(path: &Path) -> Option<tidy_core::TimeEvidence> {
+    use tidy_core::{Policy, TimeEvidence};
     let mut file = File::open(path).ok()?;
     let end = file.metadata().ok()?.len();
     let moov = find_atom(&mut file, 0..end, b"moov")?;
     if let Some(value) =
         quicktime_text(&mut file, moov.clone(), b"com.apple.quicktime.creationdate")
     {
-        if let Ok(date) = DateTime::parse_from_rfc3339(&value)
-            .or_else(|_| DateTime::parse_from_str(&value, "%Y-%m-%dT%H:%M:%S%.f%z"))
-        {
-            return super::metadata::archive_time(date.to_utc());
+        if let Some(date) = TimeEvidence::quicktime_text(&value) {
+            return Some(date);
         }
     }
-    let created = movie_header(&mut file, moov)?.created;
-    if created == 0 {
-        return None;
-    }
-    let unix = i64::try_from(created).ok()?.checked_sub(2_082_844_800)?;
-    super::metadata::archive_time(DateTime::from_timestamp(unix, 0)?)
+    let header = movie_header(&mut file, moov)?;
+    TimeEvidence::movie_header(Policy::Cli017, header.version, header.created)
 }
 
 fn video_track(file: &mut File, trak: std::ops::Range<u64>) -> Option<()> {
