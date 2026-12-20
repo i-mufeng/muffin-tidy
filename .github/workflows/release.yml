@@ -4,9 +4,10 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch: {}
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -33,12 +34,12 @@ jobs:
 
           # macOS x86_64
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15
             archive: tar.gz
 
           # macOS Apple Silicon
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             archive: tar.gz
 
           # Windows x86_64
@@ -54,6 +55,20 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Manual checks use the package version and never publish a release.
+      - name: Check package version
+        shell: bash
+        run: |
+          tag="v$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml)"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ ]] || exit 1
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "Expected tag $tag for this Cargo.toml" >&2
+            exit 1
+          fi
+          echo "PACKAGE_TAG=$tag" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -87,8 +102,13 @@ jobs:
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
 
+      # Cross builds are gated by the native tests for their runner family.
+      - name: Run host regression tests
+        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'x86_64-pc-windows-msvc' || matrix.target == 'aarch64-apple-darwin'
+        run: cargo test --locked --all-targets
+
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --locked --release --target ${{ matrix.target }}
 
       - name: Determine binary name
         id: bin
@@ -104,18 +124,18 @@ jobs:
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
-          ASSET="mtidy-${{ github.ref_name }}-${{ matrix.target }}.tar.gz"
+          ASSET="mtidy-${PACKAGE_TAG}-${{ matrix.target }}.tar.gz"
           cp target/${{ matrix.target }}/release/${{ steps.bin.outputs.name }} mtidy
-          tar -czf "$ASSET" mtidy README.md
+          tar -czf "$ASSET" mtidy README.md README_CN.md config.example.toml
           echo "ASSET=$ASSET" >> $GITHUB_ENV
 
       - name: Package (zip)
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
-          $asset = "mtidy-${{ github.ref_name }}-${{ matrix.target }}.zip"
+          $asset = "mtidy-$env:PACKAGE_TAG-${{ matrix.target }}.zip"
           Copy-Item "target\${{ matrix.target }}\release\${{ steps.bin.outputs.name }}" "mtidy.exe"
-          Compress-Archive -Path mtidy.exe, README.md -DestinationPath $asset
+          Compress-Archive -Path mtidy.exe, README.md, README_CN.md, config.example.toml -DestinationPath $asset
           "ASSET=$asset" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Upload artifact
@@ -123,26 +143,31 @@ jobs:
         with:
           name: mtidy-${{ matrix.target }}
           path: ${{ env.ASSET }}
+          if-no-files-found: error
           retention-days: 1
 
   release:
     name: Create Release
     needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts/
           merge-multiple: true
+          pattern: mtidy-*
 
       - name: Generate checksums
         run: |
           cd artifacts
-          sha256sum * > checksums.txt
+          archives=(mtidy-"$GITHUB_REF_NAME"-*)
+          [[ ${#archives[@]} -eq 7 ]] || { echo "Incomplete platform archives" >&2; exit 1; }
+          for asset in "${archives[@]}"; do test -s "$asset"; done
+          sha256sum "${archives[@]}" > checksums.txt
           cat checksums.txt
 
       - name: Create GitHub Release
@@ -150,6 +175,7 @@ jobs:
         with:
           files: |
             artifacts/*
+          fail_on_unmatched_files: true
           generate_release_notes: true
           draft: false
           prerelease: ${{ contains(github.ref_name, '-') }}
