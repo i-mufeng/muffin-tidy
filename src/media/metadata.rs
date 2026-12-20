@@ -80,22 +80,8 @@ pub fn extract_time(path: &Path) -> Result<(DateTime<Local>, TimeSource)> {
         .unwrap_or_default();
 
     let is_video = matches!(
-        ext.as_str(),
-        "mp4"
-            | "m4v"
-            | "mov"
-            | "3gp"
-            | "3g2"
-            | "avi"
-            | "mkv"
-            | "mpeg"
-            | "mpg"
-            | "mpe"
-            | "webm"
-            | "wmv"
-            | "flv"
-            | "mts"
-            | "m2ts"
+        tidy_core::format::classify_extension(&ext),
+        Some(tidy_core::MediaType::Vdo)
     );
 
     if matches!(ext.as_str(), "mov" | "mp4" | "m4v" | "3gp" | "3g2") {
@@ -177,33 +163,7 @@ fn try_video_time(path: &Path) -> Result<(DateTime<Local>, TimeSource)> {
     anyhow::bail!("no video creation_time found")
 }
 
-/// Apple MakerNote uses a big-endian IFD with offsets relative to the note itself.
-fn apple_identifier(note: &[u8]) -> Option<&str> {
-    let body = note.strip_prefix(b"Apple iOS\0\0\x01MM")?;
-    let count = usize::from(u16::from_be_bytes(body.get(..2)?.try_into().ok()?));
-    let table = body.get(2..2 + count * 12)?;
-    let mut found = None;
-    for entry in table.chunks_exact(12) {
-        if entry[..4] != [0, 17, 0, 2] {
-            continue;
-        } // AssetIdentifier, ASCII
-        let size = u32::from_be_bytes(entry[4..8].try_into().ok()?) as usize;
-        let offset = u32::from_be_bytes(entry[8..12].try_into().ok()?) as usize;
-        if !(5..=257).contains(&size) || offset < 16 + count * 12 || found.is_some() {
-            return None;
-        }
-        let data = note.get(offset..offset.checked_add(size)?)?;
-        let id = std::str::from_utf8(data)
-            .ok()?
-            .trim_end_matches('\0')
-            .trim();
-        if id.is_empty() || id.len() > 256 || !id.is_ascii() || id.chars().any(char::is_control) {
-            return None;
-        }
-        found = Some(id);
-    }
-    found
-}
+use tidy_core::motion::apple_identifier;
 
 /// Match the image's Apple asset ID to com.apple.quicktime.content.identifier in its MOV.
 pub fn read_content_identifier(path: &Path) -> Option<String> {

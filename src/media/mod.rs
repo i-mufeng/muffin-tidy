@@ -7,29 +7,7 @@ mod format_test;
 pub mod livephoto;
 pub mod metadata;
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum MediaType {
-    Img,
-    Vdo,
-    Lpo,
-}
-
-impl MediaType {
-    pub fn prefix(&self) -> &'static str {
-        match self {
-            MediaType::Img => "Img",
-            MediaType::Vdo => "Vdo",
-            MediaType::Lpo => "Lpo",
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum TimeSource {
-    ExifDateTime,
-    FileModified,
-    FileCreated,
-}
+pub use tidy_core::{MediaType, TimeSource};
 
 #[derive(Debug, Clone)]
 pub struct MediaFile {

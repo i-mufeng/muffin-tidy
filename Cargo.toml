@@ -32,7 +32,6 @@ dunce = "1.0.5"
 filetime = "0.2.27"
 
 tempfile = "3"
-quick-xml = "0.38.4"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
