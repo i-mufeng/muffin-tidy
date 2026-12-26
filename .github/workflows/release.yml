@@ -54,14 +54,17 @@ jobs:
             os: ubuntu-22.04
             archive: tar.gz
 
-          # macOS x86_64
+          # Run the macOS host suite on Intel. The ARM64 hosted pool has
+          # repeatedly cancelled both builds before assigning a runner.
           - target: x86_64-apple-darwin
-            os: macos-15
+            os: macos-15-intel
+            mac_arch: x86_64
             archive: tar.gz
 
-          # macOS Apple Silicon
+          # Cross-compile Apple Silicon against the same macOS SDK.
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: macos-15-intel
+            mac_arch: arm64
             archive: tar.gz
 
           # Windows x86_64
@@ -126,7 +129,7 @@ jobs:
 
       # Cross builds are gated by the native tests for their runner family.
       - name: Run host regression tests
-        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'x86_64-pc-windows-msvc' || matrix.target == 'aarch64-apple-darwin'
+        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'x86_64-pc-windows-msvc' || matrix.target == 'x86_64-apple-darwin'
         shell: pwsh
         env:
           MTIDY_FIXTURE_REPORT: ${{ runner.temp }}/library-v1
@@ -146,7 +149,7 @@ jobs:
           }
 
       - name: Retain host compatibility reports
-        if: always() && (matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'x86_64-pc-windows-msvc' || matrix.target == 'aarch64-apple-darwin')
+        if: always() && (matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'x86_64-pc-windows-msvc' || matrix.target == 'x86_64-apple-darwin')
         uses: actions/upload-artifact@v4
         with:
           name: library-v1-${{ matrix.target }}
@@ -156,6 +159,15 @@ jobs:
 
       - name: Build
         run: cargo build --locked --release -p muffin-tidy --bin mtidy --target ${{ matrix.target }}
+
+      - name: Verify macOS executable architecture
+        if: runner.os == 'macOS'
+        run: |
+          binary="target/${{ matrix.target }}/release/mtidy"
+          lipo "$binary" -verify_arch ${{ matrix.mac_arch }}
+          if [[ "${{ matrix.mac_arch }}" == "$(uname -m)" ]]; then
+            "$binary" --version
+          fi
 
       - name: Determine binary name
         id: bin
