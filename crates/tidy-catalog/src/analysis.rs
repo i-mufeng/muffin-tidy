@@ -184,13 +184,17 @@ impl Profile {
     }
 }
 
+pub(crate) fn primary_role(role: &str) -> bool {
+    matches!(role, "photo" | "still" | "embedded" | "raw")
+}
+
 fn primary(a: &Asset) -> Option<&str> {
     if a.state != "complete" {
         return None;
     }
     a.members
         .iter()
-        .find(|m| matches!(m.role.as_str(), "photo" | "still" | "embedded" | "raw"))
+        .find(|m| primary_role(&m.role))
         .map(|m| m.file_id.as_str())
 }
 

@@ -2,7 +2,7 @@
 //! are preserved. Only a visible, persisted pin can take priority over a score.
 use super::*;
 use evaluation::Prediction;
-use grouping::{Group, Row, group_rows};
+use grouping::{Group, Membership, Row, group_rows};
 
 const LIMIT: usize = 4;
 
@@ -314,6 +314,87 @@ enum Projection<'a> {
     Frozen(&'a [String], &'a HashMap<String, Vec<Revision>>),
 }
 
+// Only the most recent query's membership survives pagination. Asset payloads,
+// scores, authorizations and exposure checks always come from the transaction.
+// Uncommitted or failed projections cannot populate this index.
+pub(crate) struct PageIndex {
+    scope: IndexScope,
+    data: Membership,
+}
+
+#[derive(Clone, PartialEq)]
+struct IndexScope {
+    stamp: crate::ReadStamp,
+    filter: String,
+    sort: String,
+    profile: Profile,
+}
+
+impl IndexScope {
+    fn read(tx: &Connection, q: &Query, profile: &Profile) -> Result<Self> {
+        let stamp = crate::ReadStamp::read(tx)?;
+        ensure!(
+            q.seq.is_none_or(|s| s == stamp.seq),
+            "图库视图已变化，请重新定位"
+        );
+        Ok(Self {
+            stamp,
+            filter: q.filter.clone(),
+            sort: q.sort.clone(),
+            profile: profile.clone(),
+        })
+    }
+}
+
+impl PageIndex {
+    fn page(
+        &self,
+        tx: &Connection,
+        query: &Query,
+        weights: Option<[f64; 3]>,
+        projection: Projection<'_>,
+    ) -> Result<(Vec<Row>, Vec<Group>)> {
+        let mut rows = Vec::new();
+        let mut groups = Vec::new();
+        let visible = match projection {
+            Projection::Swap(_, selected) => {
+                let group = self
+                    .data
+                    .groups
+                    .iter()
+                    .find(|group| {
+                        group
+                            .indices
+                            .iter()
+                            .any(|&i| self.data.members[i].0 == selected[0].asset_id)
+                    })
+                    .context("候选组不在当前筛选内")?;
+                std::slice::from_ref(group)
+            }
+            _ => {
+                let remaining = self.data.groups.get(query.offset..).unwrap_or_default();
+                &remaining[..remaining.len().min(query.limit)]
+            }
+        };
+        for mut group in visible.iter().cloned() {
+            for i in &mut group.indices {
+                let (id, rank) = &self.data.members[*i];
+                let asset = current_asset(tx, id)?;
+                let mut row = Row::new(tx, asset, &self.scope.profile, weights)?;
+                // FileModified fallback compares positions within the full
+                // batch. A page-relative position would change representatives.
+                if let (Some(scene), Some(rank)) = (&mut row.scene, rank) {
+                    scene.ordinal = *rank;
+                }
+                *i = rows.len();
+                rows.push(row);
+            }
+            groups.push(group);
+        }
+        Ok((rows, groups))
+    }
+}
+
 impl Catalog {
     pub fn vision_candidates(&self, query: &Query, profile: &Profile) -> Result<CandidatePage> {
         self.candidate_page(query, profile, Projection::Page)
@@ -427,13 +508,39 @@ impl Catalog {
         profile.validate()?;
         ensure!((1..=256).contains(&query.limit), "页长应为 1–256");
         let tx = self.conn.unchecked_transaction()?;
-        let version = seq(&tx)?;
+        let index_scope = IndexScope::read(&tx, query, profile)?;
+        let version = index_scope.stamp.seq;
         let (mut evaluation, weights) = ranking::model(&tx, profile)?;
-        let (mut rows, groups) = group_rows(&tx, self.matching(query)?, profile, weights, true)?;
+        let mut previous = self
+            .candidate_index
+            .take()
+            .filter(|i| i.scope == index_scope);
+        if previous.is_none() {
+            previous = grouping::membership(&tx, query, profile)?.map(|data| PageIndex {
+                scope: index_scope.clone(),
+                data,
+            });
+        }
+        let (mut rows, groups) = if let Some(index) = &previous {
+            index.page(&tx, query, weights, projection)?
+        } else {
+            group_rows(&tx, self.matching(query)?, profile, weights, true)?
+        };
         let personal = preference::apply_active(&tx, profile, &mut rows, &groups)?;
         evaluation.personal_active |= personal;
-        let analyzed = rows.iter().filter(|r| r.card.score.is_some()).count();
-        let total = groups.len();
+        let (total, analyzed, assets) = if let Some(index) = &previous {
+            (
+                index.data.groups.len(),
+                index.data.analyzed,
+                index.data.members.len(),
+            )
+        } else {
+            (
+                groups.len(),
+                rows.iter().filter(|r| r.card.score.is_some()).count(),
+                rows.len(),
+            )
+        };
         let settings = settings(&tx)?;
         let scope = (
             &self.library_id,
@@ -447,7 +554,7 @@ impl Catalog {
             &evaluation.candidate_id,
         );
         let mut visible = Vec::new();
-        for (index, g) in groups.into_iter().enumerate() {
+        for (index, g) in groups.iter().enumerate() {
             if let Projection::Swap(_, selected) = projection {
                 if !g
                     .indices
@@ -456,10 +563,12 @@ impl Catalog {
                 {
                     continue;
                 }
-            } else if index < query.offset || index - query.offset >= query.limit {
+            } else if previous.is_none()
+                && (index < query.offset || index - query.offset >= query.limit)
+            {
                 continue;
             }
-            let mut view = project(&rows, g, weights.is_some() || personal)?;
+            let mut view = project(&rows, g.clone(), weights.is_some() || personal)?;
             let hashes = view
                 .members
                 .iter()
@@ -502,11 +611,29 @@ impl Catalog {
                 .flat_map(|g| g.members.iter().map(|m| &m.asset)),
         )?;
         tx.commit()?;
+        // The only writes made by this transaction are exposure receipts.
+        self.carry_stats_after_exposure(index_scope.stamp);
+        // Keep a single bounded entry; do not retain decoded features.
+        if assets <= 250_000 {
+            let mut index = previous.unwrap_or_else(|| PageIndex {
+                scope: index_scope,
+                data: Membership {
+                    groups,
+                    members: rows
+                        .into_iter()
+                        .map(|r| (r.card.asset.asset_id, r.scene.map(|s| s.ordinal)))
+                        .collect(),
+                    analyzed,
+                },
+            });
+            index.scope.stamp.local = self.conn.total_changes();
+            self.candidate_index.set(Some(index));
+        }
         Ok(CandidatePage {
             seq: version,
             total,
             analyzed,
-            unavailable: rows.len() - analyzed,
+            unavailable: assets - analyzed,
             paused: settings.0,
             groups: visible,
             evaluation,

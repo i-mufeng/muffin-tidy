@@ -314,6 +314,8 @@ pub struct UpgradePlan {
 
 pub struct Catalog {
     pub(crate) conn: Connection,
+    candidate_index: std::cell::Cell<Option<analysis::shortlist::PageIndex>>,
+    cached_stats: std::cell::Cell<Option<(ReadStamp, recovery::Stats)>>,
     pub(crate) media: PathBuf,
     pub(crate) root: PathBuf,
     pub(crate) library_id: String,
@@ -322,6 +324,25 @@ pub struct Catalog {
     identities: [String; 2],
     db_file: String,
     _leases: [Lease; 2],
+}
+
+/// Read inside a transaction. The library sequence alone misses derived
+/// writes. SQLite tracks this connection and external commits separately.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ReadStamp {
+    seq: i64,
+    local: u64,
+    external: i64,
+}
+
+impl ReadStamp {
+    fn read(db: &Connection) -> Result<Self> {
+        Ok(Self {
+            seq: seq(db)?,
+            local: db.total_changes(),
+            external: db.pragma_query_value(None, "data_version", |r| r.get(0))?,
+        })
+    }
 }
 
 pub(crate) fn integrity(conn: &Connection) -> Result<()> {
@@ -466,6 +487,8 @@ impl Catalog {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         Ok(Self {
             conn,
+            candidate_index: Default::default(),
+            cached_stats: Default::default(),
             db_file: identity(&root.join(DATABASE))?,
             root,
             media,
@@ -487,6 +510,8 @@ impl Catalog {
             [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,[r.get(3)?,r.get(4)?],r.get::<_,String>(5)?)))?;
         let cat = Self {
             conn,
+            candidate_index: Default::default(),
+            cached_stats: Default::default(),
             db_file: identity(&root.join(DATABASE))?,
             root,
             media,
@@ -768,6 +793,12 @@ fn connect(root: &Path, read_only: bool) -> Result<Connection> {
         )?
     };
     conn.busy_timeout(Duration::from_secs(2))?;
+    // A dense chronological scan probes several unrelated UUID indexes.
+    // Let their working set grow on demand, without changing the database
+    // or increasing the budget of short-lived read-only probes.
+    if !read_only {
+        conn.pragma_update(None, "cache_size", -32768)?;
+    }
     conn.execute_batch(
         "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;",
     )?;

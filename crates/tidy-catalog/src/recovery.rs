@@ -404,7 +404,7 @@ fn verify(dir: &Path, trusted: &str, json_only: bool) -> Result<(Snapshot, Boots
     ))
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Stats {
     pub files: u64,
     pub assets: u64,
@@ -421,25 +421,58 @@ pub struct Stats {
     pub last_snapshot: Option<Snapshot>,
 }
 impl Catalog {
+    /// Only candidate exposure receipts may carry the count snapshot across
+    /// a local write. A preceding import, cache edit or external commit must
+    /// still invalidate it. The watermarks are always read again in stats().
+    pub(super) fn carry_stats_after_exposure(&self, before: crate::ReadStamp) {
+        if let Some((mut stamp, stats)) = self.cached_stats.take() {
+            if stamp == before {
+                stamp.local = self.conn.total_changes();
+                self.cached_stats.set(Some((stamp, stats)));
+            }
+        }
+    }
+
     pub fn stats(&self) -> Result<Stats> {
         self.check_roots()?;
-        let count = |sql: &str| self.conn.query_row(sql, [], |r| r.get::<_, u64>(0));
-        let last_snapshot:Option<Snapshot>=self.conn.query_row("SELECT result FROM operation_receipts WHERE kind='snapshot' AND instance_epoch=? ORDER BY rowid DESC LIMIT 1",[&self.epoch],|r|r.get::<_,String>(0)).optional()?.map(|s|serde_json::from_str(&s)).transpose()?;
+        // Never cache the contents of an uncommitted outer transaction.
+        let tx = self
+            .conn
+            .is_autocommit()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()?;
+        let stamp = crate::ReadStamp::read(&self.conn)?;
+        let mut stats = match self.cached_stats.take() {
+            Some((saved, value)) if tx.is_some() && saved == stamp => value,
+            _ => self.read_counts(stamp.seq)?,
+        };
         let (exposure_seq, charge_seq) = review::watermarks(&self.conn)?;
-        let change_seq = self.change_seq()?;
-        let pending_changes = (change_seq, exposure_seq, charge_seq)
-            != last_snapshot
+        stats.exposure_seq = exposure_seq;
+        stats.charge_seq = charge_seq;
+        stats.pending_changes = (stamp.seq, exposure_seq, charge_seq)
+            != stats
+                .last_snapshot
                 .as_ref()
                 .map(|s| (s.through_seq, s.exposure_seq, s.charge_seq))
                 .unwrap_or_default();
+        if let Some(tx) = tx {
+            tx.commit()?;
+            self.cached_stats.set(Some((stamp, stats.clone())));
+        }
+        Ok(stats)
+    }
+
+    fn read_counts(&self, change_seq: i64) -> Result<Stats> {
+        let count = |sql: &str| self.conn.query_row(sql, [], |r| r.get::<_, u64>(0));
+        let last_snapshot:Option<Snapshot>=self.conn.query_row("SELECT result FROM operation_receipts WHERE kind='snapshot' AND instance_epoch=? ORDER BY rowid DESC LIMIT 1",[&self.epoch],|r|r.get::<_,String>(0)).optional()?.map(|s|serde_json::from_str(&s)).transpose()?;
         Ok(Stats {
             last_snapshot,
             files: count("SELECT count(*) FROM files")?,
             assets: count("SELECT count(*) FROM assets WHERE state!='retired'")?,
             change_seq,
-            exposure_seq,
-            charge_seq,
-            pending_changes,
+            exposure_seq: 0,
+            charge_seq: 0,
+            pending_changes: false,
             source_errors: count("SELECT count(*) FROM import_items WHERE outcome='error'")?,
             pending_backup: count("SELECT count(*) FROM backup_pending")?,
             pending_decisions: count(

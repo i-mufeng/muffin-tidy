@@ -5,6 +5,10 @@ use chrono::NaiveDateTime;
 use std::collections::VecDeque;
 use visual::Visual;
 
+mod bulk;
+#[cfg(test)]
+mod tests;
+
 pub(super) struct Scene {
     pub device: String,
     pub batch: String,
@@ -13,6 +17,24 @@ pub(super) struct Scene {
     pub fallback: bool,
     pub visual: Option<Visual>,
     cached: bool,
+}
+
+struct Clock {
+    timestamp: Option<i64>,
+    fallback: bool,
+}
+
+impl Clock {
+    fn new(capture_time: &str, source: Option<&str>, offset: Option<i64>) -> Self {
+        let timestamp = NaiveDateTime::parse_from_str(capture_time, "%Y-%m-%d %H:%M:%S")
+            .ok()
+            .and_then(|t| t.and_utc().timestamp().checked_sub(offset.unwrap_or(0)));
+        let fallback = timestamp.is_none() || matches!(source, Some("FileModified" | "") | None);
+        Self {
+            timestamp,
+            fallback,
+        }
+    }
 }
 
 type Capture = (Option<String>, Option<i64>, String, String, i64);
@@ -40,29 +62,40 @@ pub(super) fn scene(conn: &Connection, asset: &Asset, profile: &Profile) -> Resu
         "SELECT c.features FROM analysis_cache c JOIN files f ON c.file_id=f.file_id AND c.sha256=f.sha256
          WHERE c.file_id=? AND model_id=? AND preprocessing_rev=?")?
         .query_row(params![file,profile.model_id,profile.preprocessing_rev],|r|Ok(Visual::cached(r.get_ref(0)?))).optional()?.flatten();
-    let cached = entry.is_some();
-    let visual = entry.flatten();
-    let device = visual
-        .as_ref()
-        .and_then(|v| v.device.clone())
-        .unwrap_or(origin);
-    let timestamp = NaiveDateTime::parse_from_str(&asset.capture_time, "%Y-%m-%d %H:%M:%S")
-        .ok()
-        .and_then(|t| t.and_utc().timestamp().checked_sub(offset.unwrap_or(0)));
-    let fallback =
-        timestamp.is_none() || matches!(source.as_deref(), Some("FileModified" | "") | None);
-    Ok(Some(Scene {
-        device,
-        batch,
+    Ok(Some(Scene::new(
+        Clock::new(&asset.capture_time, source.as_deref(), offset),
+        &origin,
+        &batch,
         ordinal,
-        timestamp,
-        fallback,
-        visual,
-        cached,
-    }))
+        entry,
+    )))
 }
 
 impl Scene {
+    fn new(
+        clock: Clock,
+        origin: &str,
+        batch: &str,
+        ordinal: i64,
+        entry: Option<Option<Visual>>,
+    ) -> Self {
+        let cached = entry.is_some();
+        let mut visual = entry.flatten();
+        let device = visual
+            .as_mut()
+            .and_then(|v| v.device.take())
+            .unwrap_or_else(|| origin.to_owned());
+        Self {
+            device,
+            batch: batch.to_owned(),
+            ordinal,
+            timestamp: clock.timestamp,
+            fallback: clock.fallback,
+            visual,
+            cached,
+        }
+    }
+
     fn similar(&self, other: &Self) -> bool {
         if self.device != other.device || self.fallback != other.fallback {
             return false;
@@ -90,6 +123,21 @@ impl Scene {
             self.ordinal,
         )
     }
+
+    // In sort_key order, a different device, time quality or fallback batch
+    // is a permanent boundary. Don't prune fallback scenes by time. A missing
+    // timestamp can still match a valid one if their source paths are close.
+    fn expired_before(&self, current: &Self) -> bool {
+        self.device != current.device
+            || self.fallback != current.fallback
+            || if self.fallback {
+                self.batch != current.batch
+            } else {
+                self.timestamp
+                    .zip(current.timestamp)
+                    .is_some_and(|(a, b)| a.abs_diff(b) > 12)
+            }
+    }
 }
 
 pub(super) struct Row {
@@ -98,27 +146,32 @@ pub(super) struct Row {
 }
 
 impl Row {
-    fn new(
+    pub(super) fn new(
         conn: &Connection,
         asset: Asset,
         profile: &Profile,
         weights: Option<[f64; 3]>,
     ) -> Result<Self> {
         let scene = scene(conn, &asset, profile)?;
+        Ok(Self::from_scene(asset, scene, weights))
+    }
+
+    fn from_scene(asset: Asset, mut scene: Option<Scene>, weights: Option<[f64; 3]>) -> Self {
         let cached = scene.as_ref().is_some_and(|s| s.cached);
-        let visual = scene.as_ref().and_then(|s| s.visual.as_ref());
+        let visual = scene.as_mut().and_then(|s| s.visual.as_mut());
         let score = visual
+            .as_ref()
             .and_then(|v| v.factors)
             .map(|input| ranking::score(input, weights));
         let reason = match visual {
             Some(v) if weights.is_some() && score.is_some() => format!("个人偏好 · {}", v.reason),
-            Some(v) => v.reason.clone(),
+            Some(v) => std::mem::take(&mut v.reason),
             None if asset.state != "complete" => "分组待核对或缺件".into(),
             None if primary(&asset).is_none() => "没有可分析的静态主图".into(),
             None if cached => "解码失败，暂不评分".into(),
             None => "尚未分析".into(),
         };
-        Ok(Self {
+        Self {
             card: Suggestion {
                 asset,
                 cached,
@@ -126,11 +179,11 @@ impl Row {
                 reason,
             },
             scene,
-        })
+        }
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Group {
     key: Option<String>,
     pub pin: Option<String>,
@@ -229,24 +282,29 @@ fn rank_paths(conn: &Connection, rows: &mut [Row]) -> Result<()> {
     Ok(())
 }
 
-fn groups(conn: &Connection, rows: &[Row], use_manual: bool) -> Result<Vec<Group>> {
+type Registrations = HashMap<usize, (String, Option<String>)>;
+
+fn groups(rows: &[Row], registered: Registrations) -> Vec<Group> {
+    let keys = rows
+        .iter()
+        .map(|r| {
+            (
+                r.card.asset.asset_id.as_str(),
+                r.scene.as_ref().filter(|_| r.card.score.is_some()),
+            )
+        })
+        .collect::<Vec<_>>();
+    partition(&keys, registered)
+}
+
+// The full projection and the lightweight first page share one partitioner.
+// A missing or unscored scene can only join a manually registered group.
+fn partition(rows: &[(&str, Option<&Scene>)], mut registered: Registrations) -> Vec<Group> {
     let mut result = Vec::<Group>::new();
     let mut manual: HashMap<String, usize> = HashMap::new();
     let mut candidates = Vec::new();
-    let mut stmt=conn.prepare(
-        "SELECT m.group_id,g.representative FROM analysis_members m JOIN analysis_groups g USING(group_id)
-         WHERE asset_id=? AND asset_rev=?")?;
-    for (i, row) in rows.iter().enumerate() {
-        let asset = &row.card.asset;
-        let prior: Option<(String, Option<String>)> = if use_manual {
-            stmt.query_row(params![asset.asset_id, asset.asset_rev], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .optional()?
-        } else {
-            None
-        };
-        if let Some((key, pin)) = prior {
+    for (i, &(_, scene)) in rows.iter().enumerate() {
+        if let Some((key, pin)) = registered.remove(&i) {
             let index = manual.entry(key.clone()).or_insert_with(|| {
                 result.push(Group {
                     key: Some(key),
@@ -256,28 +314,31 @@ fn groups(conn: &Connection, rows: &[Row], use_manual: bool) -> Result<Vec<Group
                 result.len() - 1
             });
             result[*index].indices.push(i);
-        } else if let Some(scene) = row.scene.as_ref().filter(|_| row.card.score.is_some()) {
+        } else if let Some(scene) = scene {
             candidates.push((i, scene));
         } else {
             result.push(Group::automatic(i));
         }
     }
     candidates.sort_by(|(a, x), (b, y)| {
-        x.sort_key().cmp(&y.sort_key()).then_with(|| {
-            rows[*a]
-                .card
-                .asset
-                .asset_id
-                .cmp(&rows[*b].card.asset.asset_id)
-        })
+        x.sort_key()
+            .cmp(&y.sort_key())
+            .then_with(|| rows[*a].0.cmp(rows[*b].0))
     });
     let mut recent = VecDeque::<usize>::new();
-    for (i, _) in candidates {
+    for (i, scene) in candidates {
+        while let Some(&g) = recent.front() {
+            let first = rows[result[g].indices[0]].1.unwrap();
+            if !first.expired_before(scene) {
+                break;
+            }
+            recent.pop_front();
+        }
         let found = recent.iter().rev().find(|&&g| {
             let indices = &result[g].indices;
             indices.len() < 32
-                && similar(rows, indices[0], i)
-                && similar(rows, *indices.last().unwrap(), i)
+                && rows[indices[0]].1.unwrap().similar(scene)
+                && (indices.len() == 1 || rows[*indices.last().unwrap()].1.unwrap().similar(scene))
         });
         if let Some(&g) = found {
             result[g].indices.push(i);
@@ -290,7 +351,93 @@ fn groups(conn: &Connection, rows: &[Row], use_manual: bool) -> Result<Vec<Group
         }
     }
     result.sort_by_key(|g| *g.indices.iter().min().unwrap());
-    Ok(result)
+    result
+}
+
+pub(super) struct Membership {
+    pub groups: Vec<Group>,
+    pub members: Vec<(String, Option<i64>)>,
+    pub analyzed: usize,
+}
+
+/// Load identity, chronological position and the primary file only. Details
+/// for the requested groups are read on the very same SQLite snapshot.
+pub(super) fn membership(
+    db: &Connection,
+    q: &Query,
+    profile: &Profile,
+) -> Result<Option<Membership>> {
+    let Some(keys) = crate::decisions::grouping_keys(db, q)? else {
+        return Ok(None);
+    };
+    if !bulk::worth_scan(db, keys.len())? {
+        return Ok(None);
+    }
+    let sources = keys
+        .iter()
+        .map(|a| bulk::Source {
+            id: &a.asset_id,
+            revision: a.asset_rev,
+            capture_time: &a.capture_time,
+            file: a.primary.as_deref(),
+        })
+        .collect::<Vec<_>>();
+    let Some((scenes, registered)) = bulk::load_scenes(db, &sources, profile, true)? else {
+        return Ok(None);
+    };
+    drop(sources);
+    let rows = keys
+        .iter()
+        .zip(&scenes)
+        .map(|(key, scene)| {
+            let scored = scene
+                .as_ref()
+                .filter(|s| s.visual.as_ref().is_some_and(|v| v.factors.is_some()));
+            (key.asset_id.as_str(), scored)
+        })
+        .collect::<Vec<_>>();
+    let analyzed = rows.iter().filter(|(_, scene)| scene.is_some()).count();
+    let groups = partition(&rows, registered);
+    drop(rows);
+    let members = keys
+        .into_iter()
+        .zip(scenes)
+        .map(|(a, s)| (a.asset_id, s.map(|v| v.ordinal)))
+        .collect();
+    Ok(Some(Membership {
+        groups,
+        members,
+        analyzed,
+    }))
+}
+
+fn indexed(
+    conn: &Connection,
+    assets: Vec<Asset>,
+    profile: &Profile,
+    weights: Option<[f64; 3]>,
+    use_manual: bool,
+) -> Result<(Vec<Row>, Registrations)> {
+    let mut rows = Vec::with_capacity(assets.len());
+    let mut registered = Registrations::new();
+    let mut stmt=conn.prepare(
+        "SELECT m.group_id,g.representative FROM analysis_members m JOIN analysis_groups g USING(group_id)
+         WHERE asset_id=? AND asset_rev=?")?;
+    for asset in assets {
+        if use_manual {
+            if let Some(prior) = stmt
+                .query_row(params![asset.asset_id, asset.asset_rev], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?
+            {
+                registered.insert(rows.len(), prior);
+            }
+        }
+        rows.push(Row::new(conn, asset, profile, weights)?);
+    }
+    rank_paths(conn, &mut rows)?;
+    Ok((rows, registered))
 }
 
 /// Group once using the existing rules. An independent trial must not consume
@@ -302,12 +449,12 @@ pub(super) fn group_rows(
     weights: Option<[f64; 3]>,
     use_manual: bool,
 ) -> Result<(Vec<Row>, Vec<Group>)> {
-    let mut rows = assets
-        .into_iter()
-        .map(|asset| Row::new(conn, asset, profile, weights))
-        .collect::<Result<Vec<_>>>()?;
-    rank_paths(conn, &mut rows)?;
-    let groups = groups(conn, &rows, use_manual)?;
+    let (rows, registered) = if bulk::worth_scan(conn, assets.len())? {
+        bulk::load(conn, assets, profile, weights, use_manual)?
+    } else {
+        indexed(conn, assets, profile, weights, use_manual)?
+    };
+    let groups = groups(&rows, registered);
     Ok((rows, groups))
 }
 

@@ -386,6 +386,76 @@ fn undecodable_unscored_and_unanalyzed_are_distinct_and_never_invent_a_zero_scor
 }
 
 #[test]
+fn page_index_matches_reopen_and_invalidates_for_both_kinds_of_cache_write() -> Result<()> {
+    let names = (0..8).map(|n| format!("s{n}.jpg")).collect::<Vec<_>>();
+    let (root, mut c, a) = library(&names)?;
+    let p = Profile::default();
+    let q = Query {
+        limit: 2,
+        seq: Some(c.change_seq()?),
+        ..Query::default()
+    };
+    let first = c.vision_candidates(&q, &p)?;
+    assert_eq!((first.total, first.analyzed), (8, 0));
+    // Analysis updates the derived cache without advancing the library seq.
+    for (i, asset) in a.iter().enumerate() {
+        analyze(&mut c, asset, Some(&frame(25, &format!("cam-{}", i / 2))))?;
+    }
+    let page = c.vision_candidates(&q, &p)?;
+    assert_eq!((page.total, page.analyzed), (4, 8));
+    let last = Query {
+        offset: 2,
+        ..q.clone()
+    };
+    let warm = c.vision_candidates(&last, &p)?;
+    assert_eq!(warm.groups.len(), 2);
+    let g = &page.groups[0];
+    let swap = c.vision_swap(&last, &p, &g.snapshot_id, &[revision(&g.members[1].asset)])?;
+    assert_eq!(swap.candidates[0], g.members[1].asset.asset_id);
+    assert_eq!(
+        serde_json::to_value(c.vision_candidates(&q, &p)?)?,
+        serde_json::to_value(&page)?
+    );
+    drop(c);
+    let index = root.path().join("index");
+    let mut c = Catalog::open(&index, &root.path().join("media"))?;
+    let cold = c.vision_candidates(&last, &p)?;
+    assert_eq!(serde_json::to_value(&warm)?, serde_json::to_value(&cold)?);
+    let oldest = Query {
+        sort: "oldest".into(),
+        ..q.clone()
+    };
+    let minimum = a.iter().map(|a| &a.asset_id).min().unwrap();
+    assert!(
+        c.vision_candidates(&oldest, &p)?.groups[0]
+            .members
+            .iter()
+            .any(|m| &m.asset.asset_id == minimum)
+    );
+    let favorite = Query {
+        filter: "favorite".into(),
+        ..q.clone()
+    };
+    assert_eq!(c.vision_candidates(&favorite, &p)?.total, 0);
+    assert_eq!(c.vision_candidates(&q, &p)?.analyzed, 8);
+    let external = Connection::open(index.join("catalog.sqlite"))?;
+    external.execute("DELETE FROM analysis_cache", [])?;
+    let stale = c.vision_candidates(&q, &p)?;
+    assert_eq!((stale.total, stale.analyzed), (8, 0));
+    edit(&mut c, "merge", &a[..2], None)?;
+    assert!(c.vision_candidates(&q, &p).is_err());
+    let updated = c.vision_candidates(&Query::default(), &p)?;
+    assert_eq!(updated.total, 7);
+    assert!(
+        updated
+            .groups
+            .iter()
+            .any(|g| g.manual && g.members.len() == 2)
+    );
+    Ok(())
+}
+
+#[test]
 fn thirteenth_group_is_not_exposed_by_previous_page_or_by_failed_swaps() -> Result<()> {
     let names = (0..13).map(|n| format!("{n:02}.jpg")).collect::<Vec<_>>();
     let (root, mut c, a) = library(&names)?;
