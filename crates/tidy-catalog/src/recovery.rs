@@ -8,11 +8,10 @@ use rusqlite::{
 use serde_json::Value as Json;
 use std::{
     collections::HashSet,
-    io::{BufRead, BufReader, BufWriter},
+    io::{BufRead, BufReader, BufWriter, Read},
 };
-use tidy_core::staging::{StagedFile, stage};
+use tidy_core::staging::{SNAPSHOT_INDEX as INDEX, StagedFile, stage};
 const MANIFEST: &str = "library.jsonl";
-const INDEX: &str = "bootstrap.json";
 const TABLES: &[&str] = &[
     "files",
     "locations",
@@ -314,7 +313,20 @@ fn validate_manifest(db: &Connection, boot: &Bootstrap) -> Result<()> {
 
 fn verify(dir: &Path, trusted: &str, json_only: bool) -> Result<(Snapshot, Bootstrap)> {
     let dir = checked_root(dir)?;
-    let raw = fs::read(safe_path(&dir, INDEX)?)?;
+    // This is the first untrusted object. Even a damaged generation must
+    // not cause an unbounded allocation or block opening a special file.
+    const MAX_BOOTSTRAP: u64 = 65_536;
+    let path = safe_path(&dir, INDEX)?;
+    let meta = fs::symlink_metadata(&path)?;
+    ensure!(
+        meta.is_file() && meta.len() <= MAX_BOOTSTRAP,
+        "引导文件无效"
+    );
+    let mut raw = Vec::new();
+    File::open(path)?
+        .take(MAX_BOOTSTRAP + 1)
+        .read_to_end(&mut raw)?;
+    ensure!(raw.len() as u64 <= MAX_BOOTSTRAP, "引导文件过大");
     ensure!(
         digest(&raw) == trusted,
         "引导摘要不匹配，请使用另存的受信摘要"
@@ -492,8 +504,8 @@ impl Catalog {
             independent(&root, &backup) && independent(&media, &backup),
             "恢复目录与快照重叠"
         );
-        empty(&root)?;
-        empty(&media)?;
+        empty_destination(&root)?;
+        empty_destination(&media)?;
         let (snap, boot) = verify(&backup, trusted_digest, json_only)?;
         let h = &boot.header;
         let mut cat = Self::initialize(&root, &media, h.library_id.clone(), true)?;

@@ -4,13 +4,31 @@ fn dynamic(w: &Work) -> bool {
     matches!(w.c.kind, Some(Kind::Live | Kind::Huawei | Kind::Embedded))
 }
 
-fn current(t: &mut dyn Transport, b: &Binding, p: &Preview) -> bool {
-    t.endpoint() == &b.endpoint
-        && t.probe().is_ok_and(|q| {
-            ledger::same_binding(b, &q)
-                && ledger::private_album(&q, &p.album.id).is_ok_and(|a| a == p.album)
-        })
-        && t.endpoint() == &b.endpoint
+fn current(t: &mut dyn Transport, b: &Binding, p: &Preview) -> Reply<()> {
+    if t.endpoint() != &b.endpoint {
+        return Err(Failure::Denied);
+    }
+    let probe = t.probe();
+    if t.endpoint() != &b.endpoint {
+        return Err(Failure::Denied);
+    }
+    let q = probe?;
+    if ledger::same_binding(b, &q)
+        && ledger::private_album(&q, &p.album.id).is_ok_and(|a| a == p.album)
+    {
+        Ok(())
+    } else {
+        Err(Failure::Denied)
+    }
+}
+
+// Preserve explicit throttling and certified unsent probes. A new attempt
+// must still repeat the full authorization and dynamic checks before writing.
+fn reprobe_failure(error: Failure) -> Outcome {
+    match error {
+        Failure::Unsent | Failure::RetryAfter(_) => Outcome::failure(error, false),
+        _ => Outcome::Review("账号、权限或授权已变化"),
+    }
 }
 
 fn eligible(t: &mut dyn Transport, w: &Work) -> bool {
@@ -119,18 +137,24 @@ fn check(
             }
         }
     }
-    let permitted = !request.is_empty()
-        && t.endpoint() == &b.endpoint
-        && p.expires_at > now()
-        && !cancel()
-        && (!work.iter().any(dynamic) || current(t, b, p));
+    let permission =
+        if request.is_empty() || t.endpoint() != &b.endpoint || p.expires_at <= now() || cancel() {
+            Err(Failure::Denied)
+        } else if work.iter().any(dynamic) {
+            current(t, b, p)
+        } else {
+            Ok(())
+        };
     // The second probe can take time. Do not dispatch the already built
     // checksums if any member was withdrawn during it. Unaffected siblings
     // return to the queue and build a fresh batch on the next advance.
     if cancel() {
         return work.iter().map(|_| Outcome::Deferred).collect();
     }
-    if !permitted || p.expires_at <= now() {
+    if let Err(error) = permission {
+        return work.iter().map(|_| reprobe_failure(error)).collect();
+    }
+    if p.expires_at <= now() {
         return work
             .iter()
             .map(|_| Outcome::Review("授权失效或动态兼容性未确认"))
@@ -263,13 +287,13 @@ fn asset_proof(
     } else if a.live_video_id.is_some() {
         return Outcome::Review("检测到未授权的动态关系");
     }
-    if cancel()
-        || t.endpoint() != &b.endpoint
-        || !eligible(t, w)
-        || !current(t, b, p)
-        || cancel()
-        || p.expires_at <= now()
-    {
+    if cancel() || t.endpoint() != &b.endpoint || !eligible(t, w) {
+        return Outcome::Review("账号、权限或授权已变化");
+    }
+    if let Err(error) = current(t, b, p) {
+        return reprobe_failure(error);
+    }
+    if cancel() || p.expires_at <= now() {
         return Outcome::Review("账号、权限或授权已变化");
     }
     if a.album_ids.contains(&p.album.id) {
@@ -327,12 +351,15 @@ pub(super) fn execute(
             } else {
                 None
             };
-            if !eligible(t, w)
-                || (dynamic(w) && !current(t, b, p))
-                || cancel()
-                || t.endpoint() != &b.endpoint
-                || p.expires_at <= now()
-            {
+            if cancel() || t.endpoint() != &b.endpoint || !eligible(t, w) {
+                return vec![Outcome::NotSent("动态成员冲突或授权需重新核对")];
+            }
+            if dynamic(w) {
+                if let Err(error) = current(t, b, p) {
+                    return vec![reprobe_failure(error).before_upload()];
+                }
+            }
+            if cancel() || t.endpoint() != &b.endpoint || p.expires_at <= now() {
                 Outcome::NotSent("动态成员冲突或授权需重新核对")
             } else {
                 match t.upload(Upload {

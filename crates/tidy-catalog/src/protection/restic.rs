@@ -533,7 +533,7 @@ impl Restic {
         card.validate()?;
         let dir = checked_root(empty_dir)?;
         destination.unrelated(&dir)?;
-        empty(&dir)?;
+        crate::empty_destination(&dir)?;
         let repo = self.repository(destination, &Settings::default())?;
         repo.matches(&card.repo_id)?;
         let src = tempfile::tempdir()?;
@@ -638,7 +638,7 @@ impl Restic {
         card.validate()?;
         let dir = checked_root(empty_dir)?;
         destination.unrelated(&dir)?;
-        empty(&dir)?;
+        crate::empty_destination(&dir)?;
         let repo = self.repository(destination, &Settings::default())?;
         repo.matches(&card.repo_id)?;
         if verify_repository_index {

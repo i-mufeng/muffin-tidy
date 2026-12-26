@@ -63,6 +63,14 @@ pub(super) fn revoke_session(db: &Connection) -> Result<()> {
         "UPDATE ai_policy SET review_generation=review_generation+1",
         [],
     )?;
+    // An interrupted delivery is as uncertain as a response without usage.
+    // Pause only on this transition. A later, explicit re-enable must survive
+    // a clean restart even when old unknown charges remain in the ledger.
+    db.execute(
+        "UPDATE ai_policy SET cloud_enabled=0,paused_reason='unknown'
+         WHERE EXISTS(SELECT 1 FROM ai_charges WHERE state='dispatching')",
+        [],
+    )?;
     let mut list = db.prepare(
         "SELECT attempt_id FROM ai_charges WHERE state IN ('reserved','dispatching') ORDER BY charge_seq"
     )?;

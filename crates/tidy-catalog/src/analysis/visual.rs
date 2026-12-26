@@ -118,6 +118,38 @@ pub(super) fn extract(frame: Option<&Frame>) -> Result<Option<Visual>> {
 }
 
 impl Visual {
+    /// A valid JSON null is a cached decoder failure. Malformed entries must
+    /// instead behave like cache misses, including during incremental analysis.
+    pub fn cached(value: rusqlite::types::ValueRef<'_>) -> Option<Option<Self>> {
+        let bytes = value.as_bytes().ok()?;
+        // Even a 2048-component descriptor fits comfortably in this bound.
+        // Check the borrowed SQLite value before allocating a Rust copy.
+        if bytes.len() > 65_536 {
+            return None;
+        }
+        Self::decode(bytes).ok()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Option<Self>> {
+        let visual: Option<Self> = serde_json::from_slice(bytes)?;
+        if let Some(v) = &visual {
+            ensure!(
+                (1..=1024).contains(&v.width)
+                    && (1..=1024).contains(&v.height)
+                    && (1..=8).contains(&v.orientation)
+                    && v.embedding.len() <= 2048
+                    && v.embedding.iter().all(|x| x.is_finite())
+                    && v.factors.is_none_or(|f| {
+                        v.width.min(v.height) >= 16
+                            && v.blocks.len() == 72
+                            && f.into_iter().all(|x| (0.0..=1.0).contains(&x))
+                    }),
+                "本地分析缓存无效"
+            );
+        }
+        Ok(visual)
+    }
+
     pub fn near(&self, other: &Self, unknown_time: bool) -> bool {
         let limit = if unknown_time { 6 } else { 10 };
         if self.factors.is_none()

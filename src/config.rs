@@ -71,7 +71,7 @@ pub struct Cli {
     #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="true")]
     pub include_hidden: Option<bool>,
 
-    /// 并行线程数（0 = 自动）
+    /// 哈希并行线程数（0 = 自动，手动最多 64）
     #[arg(long)]
     pub threads: Option<usize>,
 

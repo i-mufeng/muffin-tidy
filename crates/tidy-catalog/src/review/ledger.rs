@@ -279,6 +279,13 @@ pub(super) fn summary(db: &Connection, now: i64) -> Result<Status> {
 }
 
 impl Catalog {
+    /// Check a live preview's policy generation without enumerating the
+    /// request history and charge ledger. Dispatch still checks all gates.
+    pub fn review_generation(&self) -> Result<i64> {
+        self.check_roots()?;
+        generation(&self.conn)
+    }
+
     pub fn review_cache_accepted(
         &self,
         set: &str,

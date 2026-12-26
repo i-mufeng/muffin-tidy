@@ -237,6 +237,46 @@ fn stale_and_cancelled_tasks_cannot_overwrite_a_newer_view() -> Result<()> {
 }
 
 #[test]
+fn broken_cache_entries_are_isolated_and_rebuilt_without_clearing_other_profiles() -> Result<()> {
+    let (_temp, mut c) = library()?;
+    let a = ingest(&mut c, "corrupt", &["a.jpg", "b.jpg"])?;
+    let profile = Profile::default();
+    let other = Profile {
+        model_id: "other".into(),
+        ..profile.clone()
+    };
+    for asset in &a {
+        for p in [&profile, &other] {
+            analyze(&mut c, asset, Some(&frame(120, 30)), p)?;
+        }
+    }
+    let db = rusqlite::Connection::open(c.root().join("catalog.sqlite"))?;
+    for assignment in [
+        "sha256='obsolete'",
+        "features='{'",
+        "features='{',modified_ns=x'ff'",
+        "features='null' || printf('%65536s','')",
+        "features=CAST(x'ff' AS TEXT)",
+        "features=json_set(features,'$.factors[0]',42)",
+        "features=json_set(features,'$.height',0)",
+    ] {
+        db.execute(
+            &format!("UPDATE analysis_cache SET {assignment} WHERE file_id=? AND model_id=?"),
+            rusqlite::params![a[0].members[0].file_id, profile.model_id],
+        )?;
+        assert_eq!(view(&c)?.analyzed, 1, "{assignment}");
+        assert_eq!(
+            c.vision_candidates(&Query::default(), &profile)?.analyzed,
+            1
+        );
+        analyze(&mut c, &a[0], Some(&frame(120, 30)), &profile)?;
+        assert_eq!(view(&c)?.analyzed, 2, "{assignment}");
+        assert_eq!(c.suggestions(&Query::default(), &other)?.analyzed, 2);
+    }
+    Ok(())
+}
+
+#[test]
 fn incremental_analysis_invalidates_unhealthy_files_across_profiles() -> Result<()> {
     let (_temp, mut c) = library()?;
     let a = ingest(&mut c, "cache", &["a.jpg", "b.jpg"])?;

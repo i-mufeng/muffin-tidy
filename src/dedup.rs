@@ -16,8 +16,18 @@ pub fn hash_source(source: &MediaFile) -> Result<[u8; 32]> {
     Ok(hash)
 }
 
-/// Compute hashes for all files in parallel using rayon.
-/// `threads`: 0 = auto (capped at 4 to avoid I/O flooding), otherwise use specified count.
+// A mistyped thread count must not create thousands of native threads.
+fn hash_threads(requested: usize, files: usize) -> usize {
+    let limit = match requested {
+        0 => std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4),
+        n => n.min(64),
+    };
+    limit.min(files).max(1)
+}
+
+/// Compute hashes in a dedicated I/O pool without initializing global Rayon.
 /// `show_progress`: whether to display a progress bar.
 pub fn compute_hashes_parallel(
     files: &mut [MediaFile],
@@ -28,18 +38,16 @@ pub fn compute_hashes_parallel(
         return Ok(());
     }
 
-    // Hash computation is I/O-bound; cap at 4 to avoid disk flooding.
-    let num_threads = match threads {
-        0 => 4.min(rayon::current_num_threads()),
-        n => n.min(files.len()).min(rayon::max_num_threads()),
-    };
+    let num_threads = hash_threads(threads, files.len());
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(num_threads)
         .build()
         .or_else(|_| rayon::ThreadPoolBuilder::new().num_threads(1).build())?;
 
     let total_files = files.len();
-    let total_bytes: u64 = files.iter().map(|f| f.file_size).sum();
+    let total_bytes = files
+        .iter()
+        .fold(0u64, |n, f| n.saturating_add(f.file_size));
 
     let pb = if show_progress {
         let pb = Arc::new(ProgressBar::new(total_bytes));
@@ -102,6 +110,14 @@ mod tests {
         let mut f = NamedTempFile::new().unwrap();
         f.write_all(content).unwrap();
         f
+    }
+
+    #[test]
+    fn hash_workers_remain_bounded_for_large_or_sparse_batches() {
+        assert_eq!(hash_threads(usize::MAX, 1_000_000), 64);
+        assert_eq!(hash_threads(64, 2), 2);
+        assert_eq!(hash_threads(0, 1), 1);
+        assert!((1..=4).contains(&hash_threads(0, 200)));
     }
 
     #[test]

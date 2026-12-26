@@ -106,25 +106,52 @@ fn select(c: &Catalog, req: &ExportRequest) -> Result<Vec<Asset>> {
     Ok(assets)
 }
 
-type Occupied = BTreeMap<String, Vec<String>>;
+struct Present {
+    name: String,
+    // A planning hint for this preview only. Delivery always re-hashes the
+    // chosen files, including when a different asset populated this cache.
+    digest: Option<String>,
+}
+type Occupied = BTreeMap<String, Vec<Present>>;
 
-fn occupied(root: &Path, dir: &str) -> Result<Occupied> {
-    let mut result = Occupied::new();
+fn visit_names(
+    root: &Path,
+    dir: &str,
+    mut visit: impl FnMut(&str, &str) -> Result<()>,
+) -> Result<()> {
     let folder = safe_path(root, dir)?;
+    crate::outside_libraries(&folder)?;
     if !folder.try_exists()? {
-        return Ok(result);
+        return Ok(());
     }
     for entry in fs::read_dir(folder)? {
         let name = entry?
             .file_name()
             .into_string()
             .map_err(|_| anyhow::anyhow!("目标包含无法解析的文件名"))?;
-        let stem = name.split('.').next().unwrap().to_lowercase();
+        let stem = name.split('.').next().unwrap();
         // Extra members use a -role-NN suffix, but reserve their entire group.
-        let mut pieces = stem.split('-');
-        let base = pieces.by_ref().take(3).collect::<Vec<_>>().join("-");
-        result.entry(base).or_default().push(name);
+        let base = stem
+            .match_indices('-')
+            .nth(2)
+            .map_or(stem, |(i, _)| &stem[..i]);
+        visit(base, &name)?;
     }
+    Ok(())
+}
+
+fn occupied(root: &Path, dir: &str) -> Result<Occupied> {
+    let mut result = Occupied::new();
+    visit_names(root, dir, |base, name| {
+        result
+            .entry(base.to_lowercase())
+            .or_default()
+            .push(Present {
+                name: name.into(),
+                digest: None,
+            });
+        Ok(())
+    })?;
     Ok(result)
 }
 
@@ -133,18 +160,21 @@ fn reused(
     folder: &str,
     names: &[String],
     entries: &[Entry],
-    present: &[String],
+    present: &mut [Present],
 ) -> Result<Option<Vec<bool>>> {
     let mut found = vec![false; entries.len()];
-    for name in present {
-        let Some(i) = names.iter().position(|n| n == name) else {
+    for file in present {
+        let Some(i) = names.iter().position(|n| n == &file.name) else {
             return Ok(None);
         };
-        let p = safe_path(root, &format!("{folder}/{name}"))?;
-        if !p.is_file()
-            || fs::metadata(&p)?.len() != entries[i].bytes
-            || hex::encode(hash_path(&p)?) != entries[i].sha256
-        {
+        if file.digest.is_none() {
+            let p = safe_path(root, &format!("{folder}/{}", file.name))?;
+            if !p.is_file() || fs::metadata(&p)?.len() != entries[i].bytes {
+                return Ok(None);
+            }
+            file.digest = Some(hex::encode(hash_path(&p)?));
+        }
+        if file.digest.as_ref() != Some(&entries[i].sha256) {
             return Ok(None);
         }
         found[i] = true;
@@ -196,10 +226,10 @@ fn freeze_group(
         })
         .collect::<Vec<_>>();
     let (dir, base) = delivery::series(&asset.capture_time, &parts)?;
-    if !dirs.contains_key(&dir) {
-        dirs.insert(dir.clone(), occupied(root, &dir)?);
-    }
-    let occupied = &dirs[&dir];
+    let occupied = match dirs.entry(dir.clone()) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => e.insert(occupied(root, &dir)?),
+    };
     let mut entries = Vec::new();
     for m in &selected {
         let p = c.verify_file(&m.file_id)?;
@@ -223,7 +253,7 @@ fn freeze_group(
     let mut choice = None;
     let mut best = 0;
     for (stem, present) in occupied
-        .range(prefix.clone()..)
+        .range_mut(prefix.clone()..)
         .take_while(|(k, _)| k.starts_with(&prefix))
     {
         let Ok(n @ 1..=999999) = stem[prefix.len()..].parse::<u32>() else {
@@ -339,12 +369,7 @@ impl Catalog {
                 "目标与导入来源或已登记的快照重叠"
             );
         }
-        ensure!(
-            !target
-                .ancestors()
-                .any(|p| p.join("bootstrap.json").is_file() || p.join(crate::MARKER).is_file()),
-            "不可写入图库或快照"
-        );
+        crate::outside_libraries(&target)?;
         Ok(target)
     }
 
@@ -457,34 +482,38 @@ impl Catalog {
 
     fn deliver(&self, frozen: &Frozen, g: &Group, out: &mut Report) -> Result<()> {
         let root = &frozen.target;
-        let validate =
-            || -> Result<()> {
-                self.check_roots()?;
-                ensure!(identity(root)? == frozen.identity, "导出根目录已变化");
-                let now = self.asset(&g.version.asset_id)?;
-                ensure!(
-                    digest(&serde_json::to_vec(&now)?) == g.signature,
-                    "资产版本或决定已变化"
-                );
-                let index = occupied(root, &g.dir)?;
-                if let Some(present) = index.get(&g.stem) {
+        let validate = || -> Result<()> {
+            self.check_roots()?;
+            ensure!(identity(root)? == frozen.identity, "导出根目录已变化");
+            let now = self.asset(&g.version.asset_id)?;
+            ensure!(
+                digest(&serde_json::to_vec(&now)?) == g.signature,
+                "资产版本或决定已变化"
+            );
+            // Keep both fresh directory checks, but never rebuild an
+            // index for every unrelated file in the same month.
+            visit_names(root, &g.dir, |base, name| {
+                if base.eq_ignore_ascii_case(&g.stem) {
+                    let relative = format!("{}/{name}", g.dir);
                     ensure!(
-                        present.iter().all(|name| g.entries.iter().any(
-                            |e| e.existing && e.relative_target == format!("{}/{name}", g.dir)
-                        )),
+                        g.entries
+                            .iter()
+                            .any(|e| e.existing && e.relative_target == relative),
                         "同组目标已变化"
                     );
                 }
-                for e in &g.entries {
-                    let p = safe_path(root, &e.relative_target)?;
-                    if e.existing {
-                        ensure!(hex::encode(hash_path(&p)?) == e.sha256, "已有副本已变化");
-                    } else {
-                        ensure!(!p.try_exists()?, "预演后的空位已被占用");
-                    }
-                }
                 Ok(())
-            };
+            })?;
+            for e in &g.entries {
+                let p = safe_path(root, &e.relative_target)?;
+                if e.existing {
+                    ensure!(hex::encode(hash_path(&p)?) == e.sha256, "已有副本已变化");
+                } else {
+                    ensure!(!p.try_exists()?, "预演后的空位已被占用");
+                }
+            }
+            Ok(())
+        };
         validate()?;
         let mut sources = Vec::new();
         for e in &g.entries {

@@ -309,6 +309,20 @@ fn train_pairs_are_explicit_canonical_and_merging_events_invalidates_both_partit
 }
 
 #[test]
+fn merging_originals_invalidates_cross_partition_trials_in_the_same_transaction() -> Result<()> {
+    let (_temp, mut c) = library()?;
+    let a = ingest(&mut c, "first", &["a.jpg", "b.jpg"])?;
+    let b = ingest(&mut c, "second", &["c.jpg", "d.jpg", "extra.dng"])?;
+    open(&mut c, "train", &[&a])?;
+    open(&mut c, "dev", &[&b[..2]])?;
+    assert_eq!(c.trial_list()?.len(), 2);
+    // The RAW is part of the second undated event but was not itself labelled.
+    c.revise_assets(&id(), &[revision(&a[0]), revision(&b[2])])?;
+    assert!(c.trial_list()?.iter().all(|t| t.state == "invalid"));
+    Ok(())
+}
+
+#[test]
 fn resetting_a_manual_group_never_releases_related_assets() -> Result<()> {
     let (_temp, mut c) = library()?;
     let a = ingest(&mut c, "first", &["a.jpg", "b.jpg"])?;

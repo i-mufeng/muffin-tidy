@@ -332,6 +332,7 @@ impl Catalog {
         for old in &originals {
             retire(&tx, old, &key, seq)?;
         }
+        crate::analysis::trials::invalidate_if_linked(&tx)?;
         let result = current_asset(&tx, &key.0)?;
         save_receipt(&tx, kind, operation_id, &revisions, &result)?;
         tx.commit()?;

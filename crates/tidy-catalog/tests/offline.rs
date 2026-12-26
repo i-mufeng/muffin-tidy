@@ -276,6 +276,56 @@ fn invalid_backup_never_writes_originals_or_restores_over_existing_data() -> Res
 }
 
 #[test]
+fn export_rechecks_generated_subdirectories_for_other_libraries() -> Result<()> {
+    let (_base, mut c) = setup()?;
+    let src = tempdir()?;
+    fs::write(src.path().join("picture.jpg"), b"picture")?;
+    let batch = accept(&mut c, src.path())?;
+    c.assemble(&batch)?;
+    let target = tempdir()?;
+    let request = ExportRequest {
+        query: Default::default(),
+        scope: "all".into(),
+        representation: "originals".into(),
+        checked: vec![],
+    };
+    let plan = c.plan_export(&id(), target.path(), &request)?;
+    let file = target.path().join(&plan.entries[0].relative_target);
+    let folder = file.parent().unwrap();
+    fs::create_dir_all(folder)?;
+    let index = tempdir()?;
+    let _other = Catalog::create(index.path(), folder)?;
+    let result = c.commit_export(&id(), &plan.plan_id, &plan.digest)?;
+    assert_eq!((result.copied, result.errors.len()), (0, 1));
+    assert!(!file.exists());
+    assert!(c.plan_export(&id(), target.path(), &request).is_err());
+    Ok(())
+}
+
+#[test]
+fn new_and_restored_libraries_cannot_write_inside_existing_originals() -> Result<()> {
+    let (_dir, mut c) = setup()?;
+    let src = tempdir()?;
+    fs::write(src.path().join("asset.jpg"), b"photo")?;
+    accept(&mut c, src.path())?;
+    let backup = tempdir()?;
+    let s = c.snapshot("copy", backup.path())?;
+    let other = tempdir()?;
+    let old = c.snapshot("previous", other.path())?;
+    let free = tempdir()?;
+    for parent in [other.path(), c.media()] {
+        let nested = parent.join("Originals/nested");
+        fs::create_dir(&nested)?;
+        assert!(Catalog::create(free.path(), &nested).is_err());
+        assert!(Catalog::restore(backup.path(), &s.digest, &nested, free.path(), false).is_err());
+        assert_eq!(fs::read_dir(&nested)?.count(), 0);
+        assert_eq!(fs::read_dir(free.path())?.count(), 0);
+    }
+    Catalog::verify_snapshot(other.path(), &old.digest)?;
+    Ok(())
+}
+
+#[test]
 fn recovery_isolation_and_media_rebinding() -> Result<()> {
     let (base, mut c) = setup()?;
     let src = tempdir()?;

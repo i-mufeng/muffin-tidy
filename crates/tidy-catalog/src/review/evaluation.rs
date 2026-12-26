@@ -167,10 +167,10 @@ pub fn compare_motion(
     for row in rows {
         let p = &row.local;
         let count = p.candidates.len();
-        ensure!(
-            (2..=4).contains(&count) && p.cloud_winner.is_none() && !p.fallback,
-            "动态对照基线无效"
-        );
+        // A split or decode failure can leave fewer than two candidates.
+        // Keep the local fallback in both arms. Any submitted observation
+        // still has to pass the 2–4 item gate in winner().
+        ensure!(p.cloud_winner.is_none() && !p.fallback, "动态对照基线无效");
         if let (Some(a), Some(b)) = (&row.cover, &row.motion) {
             ensure!(a.mapping == b.mapping, "附帧对照必须固定排列");
         }
@@ -230,6 +230,51 @@ pub fn compare_motion(
 mod tests {
     use super::*;
     use crate::review::{Evidence, Reason, Tag};
+
+    #[test]
+    fn unreviewable_motion_groups_keep_misses_without_billing() -> Result<()> {
+        let reference = ReferenceGroup {
+            event_id: "event".into(),
+            group_id: "truth".into(),
+            members: vec!["a".into(), "b".into()],
+            first: Some("a".into()),
+            acceptable: vec!["a".into()],
+            ..Default::default()
+        };
+        for candidates in [vec![], vec![String::from("b")]] {
+            let mut row = MotionSample {
+                local: Prediction {
+                    group_id: "group".into(),
+                    members: reference.members.clone(),
+                    unscored: 2 - candidates.len(),
+                    winner: candidates.first().cloned(),
+                    candidates,
+                    ..Default::default()
+                },
+                cover: None,
+                motion: None,
+                timings: vec![],
+            };
+            let refs = std::slice::from_ref(&reference);
+            let report = compare_motion(refs, std::slice::from_ref(&row))?;
+            for arm in [report.cover, report.motion] {
+                assert_eq!(
+                    (arm.requests, arm.reserved_micros, arm.not_submitted),
+                    (0, 0, 1)
+                );
+                assert_eq!(arm.metrics.end_to_end_top1.total, 1);
+                assert_eq!(arm.metrics.end_to_end_top1.hits, 0);
+                assert_eq!(arm.metrics.fallbacks, 1);
+            }
+            row.cover = Some(Observation {
+                mapping: row.local.candidates.clone(),
+                result: None,
+            });
+            assert!(compare_motion(refs, &[row]).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn thirty_independent_synthetic_motion_events_keep_both_denominators() -> Result<()> {
         let mut refs = Vec::new();

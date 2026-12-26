@@ -81,8 +81,12 @@ fn cache_only(n: u32) -> Group {
 #[test]
 fn policy_preview_and_replay_are_not_send_grants() -> Result<()> {
     let (mut c, _a, _b) = library()?;
+    let initial = c.review_generation()?;
+    assert_eq!(initial, c.review_status(T)?.generation);
     assert_eq!(estimate(6)?, 27034);
     c.review_configure("off", None, false, &limits(), T)?;
+    assert!(c.review_generation()? > initial);
+    assert_eq!(c.review_generation()?, c.review_status(T)?.generation);
     let p = pilot(&c, vec![group(1)])?;
     assert!(p.total_micros > 0);
     assert!(c.review_confirm("confirm", SESSION, &p, T).is_err());
@@ -492,6 +496,9 @@ fn reopening_a_crashed_dispatch_keeps_the_bill_but_never_a_grant() -> Result<()>
     assert!(claim(&mut c, &p, 1).is_err());
     let s = c.review_status(T)?;
     assert!(s.requests.is_empty());
+    assert!(!s.enabled);
+    assert_eq!(s.paused_reason.as_deref(), Some("unknown"));
+    assert!(reserved(&mut c, 3).is_err());
     assert_eq!(
         (s.used_count, s.reserved_count, s.unknown_micros),
         (1, 0, estimate(2)?)

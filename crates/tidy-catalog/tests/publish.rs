@@ -1227,6 +1227,50 @@ fn item_withdrawn_during_dynamic_reprobe_never_discloses_any_checksum() -> Resul
 }
 
 #[test]
+fn transient_reprobe_backoff_never_discloses_or_repeats_an_upload() -> Result<()> {
+    for fail_at in [2, 3] {
+        let mut b = Bench::new(0)?;
+        b.enable(Kind::Live)?;
+        let plan = b.start("a")?;
+        assert_eq!(b.step(&plan)?, "motion");
+        let mut calls = 0;
+        b.t.on_probe = Some(Box::new(move || {
+            calls += 1;
+            if calls == fail_at {
+                Err(Failure::RetryAfter(60))
+            } else {
+                Ok(())
+            }
+        }));
+        let state = b.c.advance_publication(&plan, &mut b.t)?;
+        assert_eq!(state.items[0].state, "motion");
+        assert!(state.items[0].next_run > 0);
+        let expected_checks = fail_at - 1;
+        let mut b = b.reopen()?;
+        assert_eq!(b.step(&plan)?, "motion");
+        assert_eq!(b.t.checks.len(), expected_checks);
+        assert_eq!(b.t.uploads(), 0);
+        b.db()?.execute("UPDATE publish_items SET next_run=0", [])?;
+        assert_eq!(b.step(&plan)?, "video_check");
+        assert_eq!(b.t.uploads(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn inconsistent_motion_step_never_panics_or_sends() -> Result<()> {
+    for step in ["motion", "video_check"] {
+        let mut b = Bench::new(1)?;
+        let plan = b.start("a")?;
+        b.db()?
+            .execute("UPDATE publish_items SET state=?", [step])?;
+        assert!(b.step(&plan).is_err());
+        assert!(b.t.log.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn failed_dynamic_preflight_only_releases_claims_before_the_upload() -> Result<()> {
     for fail_at in [2, 3] {
         let mut b = Bench::new(0)?;

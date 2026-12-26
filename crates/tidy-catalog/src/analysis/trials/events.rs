@@ -100,12 +100,30 @@ struct Evidence {
     open: bool,
 }
 
+#[derive(Default)]
 pub(in crate::analysis) struct Events {
     roots: HashMap<String, usize>,
     evidence: HashMap<usize, Evidence>,
 }
 
 impl Events {
+    /// Status and input planning only inspect sealed or consumed trials.
+    /// Avoid scanning capture metadata across an entire unlabelled library.
+    /// Never use this shortcut for allocation, exposure or mutation guards.
+    pub(in crate::analysis) fn for_preference_read(conn: &Connection) -> Result<Self> {
+        if conn
+            .prepare_cached(
+                "SELECT 1 FROM ai_trials WHERE state IN ('sealed','consumed')
+                 UNION ALL SELECT 1 FROM ai_model_runs WHERE revocation_reason IS NULL LIMIT 1",
+            )?
+            .exists([])?
+        {
+            Self::collect(conn, &[])
+        } else {
+            Ok(Self::default())
+        }
+    }
+
     pub(in crate::analysis) fn collect(
         conn: &Connection,
         groups: &[Vec<Revision>],
@@ -244,19 +262,23 @@ pub(in crate::analysis) fn guard_preference(
 
 pub(crate) fn invalidate_if_linked(conn: &Connection) -> Result<()> {
     if !conn
-        .prepare("SELECT 1 FROM ai_trials UNION ALL SELECT 1 FROM analysis_models LIMIT 1")?
+        .prepare(
+            "SELECT 1 FROM ai_trials WHERE state IN ('open','sealed','consumed')
+            UNION ALL SELECT 1 FROM analysis_models WHERE trained_seq>=0
+            UNION ALL SELECT 1 FROM ai_model_runs WHERE revocation_reason IS NULL LIMIT 1",
+        )?
         .exists([])?
     {
         return Ok(());
     }
     let graph = Events::collect(conn, &[])?;
-    let mut invalidate = vec![];
+    let mut invalidate = HashSet::new();
     let mut stmt=conn.prepare("SELECT trial_id,m.asset_id,t.change_seq FROM ai_trial_members m JOIN ai_trials t USING(trial_id)
         WHERE state IN ('open','sealed','consumed')")?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         if graph.conflict(&r.get::<_, String>(1)?, r.get(2)?)? {
-            invalidate.push(r.get::<_, String>(0)?);
+            invalidate.insert(r.get::<_, String>(0)?);
         }
     }
     if !invalidate.is_empty() {

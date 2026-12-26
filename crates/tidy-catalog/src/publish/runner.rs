@@ -132,6 +132,11 @@ fn pending<'a>(db: &Connection, r: &'a Report) -> Result<Vec<Work<'a>>> {
             !c.parts.is_empty() && c.parts.len() == known.len(),
             "发布成员缺失"
         );
+        ensure!(
+            !matches!(status.state.as_str(), "motion" | "video_check")
+                || (c.parts.len() == 2 && matches!(c.kind, Some(Kind::Live | Kind::Huawei))),
+            "发布阶段与冻结的实况成员不符"
+        );
         for part in &c.parts {
             ids.insert(&part.file_id);
         }

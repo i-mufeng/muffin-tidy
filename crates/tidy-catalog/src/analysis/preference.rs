@@ -162,7 +162,7 @@ impl Catalog {
     pub fn preference_status(&self) -> Result<Status> {
         self.check_roots()?;
         let tx = self.conn.unchecked_transaction()?;
-        let graph = Events::collect(&tx, &[])?;
+        let graph = Events::for_preference_read(&tx)?;
         let training = personal::collect(&tx, &graph, &Profile::default(), None)?.stats;
         let dev = partition(&tx, &graph, "dev")?;
         let test = partition(&tx, &graph, "test")?;
@@ -197,7 +197,7 @@ impl Catalog {
     pub fn preference_inputs(&self, test: bool) -> Result<Vec<Asset>> {
         self.check_roots()?;
         let tx = self.conn.unchecked_transaction()?;
-        let graph = Events::collect(&tx, &[])?;
+        let graph = Events::for_preference_read(&tx)?;
         let mut assets = if test {
             vec![]
         } else {

@@ -16,9 +16,10 @@ use tidy_core::{
     staging::hash_path,
 };
 
+use tidy_core::staging::{LIBRARY_MARKER as MARKER, outside_libraries};
+
 const VERSION: i64 = 4;
 const DATABASE: &str = "catalog.sqlite";
-const MARKER: &str = ".muffin-root";
 const HEADER: &str = r#"
 CREATE TABLE library(singleton INTEGER PRIMARY KEY CHECK(singleton=1),library_id TEXT UNIQUE NOT NULL,
 instance_epoch TEXT NOT NULL,change_seq INTEGER NOT NULL DEFAULT 0,root_id TEXT NOT NULL,
@@ -245,6 +246,11 @@ fn roots(root: &Path, media: &Path) -> Result<(PathBuf, PathBuf)> {
     Ok((root, media))
 }
 
+fn empty_destination(dir: &Path) -> Result<()> {
+    outside_libraries(dir)?;
+    empty(dir)
+}
+
 fn empty(dir: &Path) -> Result<()> {
     ensure!(fs::read_dir(dir)?.next().is_none(), "新建或恢复要求空目录");
     Ok(())
@@ -411,8 +417,8 @@ impl Catalog {
     }
     fn initialize(root: &Path, media: &Path, library_id: String, restoring: bool) -> Result<Self> {
         let (root, media) = roots(root, media)?;
-        empty(&root)?;
-        empty(&media)?;
+        empty_destination(&root)?;
+        empty_destination(&media)?;
         let test = tempfile::NamedTempFile::new_in(&media)?;
         let link_path = media.join(format!(".probe-{}", id()));
         fs::hard_link(test.path(), &link_path)

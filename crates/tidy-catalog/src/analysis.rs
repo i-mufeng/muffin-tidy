@@ -247,23 +247,48 @@ impl Catalog {
                 .execute("DELETE FROM analysis_cache WHERE file_id=?", [file_id])?;
             return Ok(None);
         };
-        let cached: Option<Option<String>> = self.conn.prepare_cached(
-            "SELECT modified_ns FROM analysis_cache WHERE file_id=? AND sha256=? AND model_id=? AND preprocessing_rev=?"
-        )?.query_row(params![file_id,sha256,profile.model_id,profile.preprocessing_rev], |r| r.get(0)).optional()?;
-        if let Some(stamp) = cached {
-            let current = modified_ns(&path);
-            if stamp.is_none() || stamp != current {
-                if self.verify_file(file_id).is_err() {
-                    self.conn
-                        .execute("DELETE FROM analysis_cache WHERE file_id=?", [file_id])?;
-                } else {
-                    self.conn.execute(
-                        "UPDATE analysis_cache SET modified_ns=? WHERE file_id=? AND sha256=?",
-                        params![current, file_id, sha256],
-                    )?;
+        let cached = self
+            .conn
+            .prepare_cached(
+                "SELECT modified_ns,sha256=?1,features FROM analysis_cache
+             WHERE file_id=?2 AND model_id=?3 AND preprocessing_rev=?4",
+            )?
+            .query_row(
+                params![sha256, file_id, profile.model_id, profile.preprocessing_rev],
+                |r| {
+                    Ok((
+                        r.get_ref(0)?
+                            .as_str()
+                            .ok()
+                            .filter(|s| s.len() <= 40)
+                            .map(str::to_owned),
+                        r.get::<_, bool>(1)? && visual::Visual::cached(r.get_ref(2)?).is_some(),
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((stamp, valid)) = cached {
+            if valid {
+                let current = modified_ns(&path);
+                if stamp.is_none() || stamp != current {
+                    if self.verify_file(file_id).is_err() {
+                        self.conn
+                            .execute("DELETE FROM analysis_cache WHERE file_id=?", [file_id])?;
+                    } else {
+                        self.conn.execute(
+                            "UPDATE analysis_cache SET modified_ns=? WHERE file_id=? AND sha256=?",
+                            params![current, file_id, sha256],
+                        )?;
+                    }
                 }
+                return Ok(None);
             }
-            return Ok(None);
+            // The primary key excludes sha256. Evict just the invalid profile
+            // so a fresh result can win without overwriting another valid task.
+            self.conn.execute(
+                "DELETE FROM analysis_cache WHERE file_id=? AND model_id=? AND preprocessing_rev=?",
+                params![file_id, profile.model_id, profile.preprocessing_rev],
+            )?;
         }
         Ok(Some(AnalysisTask {
             path,

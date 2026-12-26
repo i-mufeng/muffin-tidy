@@ -4,6 +4,8 @@
 
 For persistent decisions, managed originals and offline recovery, build the separate [local library tool](crates/tidy-catalog/README.md). The default `mtidy` command continues to work without SQLite.
 
+Keep exports and logs outside managed libraries and snapshots. Starting with v0.2.0, `mtidy` checks for `.muffin-root` and `bootstrap.json` in destination directories and their ancestors, including generated year/month folders.
+
 A cross-platform command-line tool for organizing media files, written in Rust.
 
 Scans source directories for photos and videos, intelligently detects iOS Live Photos and Android Motion Photos, deduplicates by content hash, and copies files into a clean date-based directory structure — **without ever modifying the source**.
@@ -111,7 +113,7 @@ Types: `Img` (image), `Vdo` (video), `Lpo` (Live Photo / Motion Photo)
 | `--recursive` | true | Recurse into subdirectories |
 | `--max-depth` | 0 (unlimited) | Max recursion depth |
 | `--include-hidden` | false | Include hidden files/dirs |
-| `--threads` | 0 (auto) | Parallel threads for hashing |
+| `--threads` | 0 (auto) | Hash workers, up to 4 automatically or 64 when specified |
 | `--log-level` | info | error / warn / info / debug / trace |
 | `--log-format` | text | text / json |
 | `--log-file` | — | Also write logs to file |

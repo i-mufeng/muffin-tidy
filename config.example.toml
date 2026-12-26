@@ -5,7 +5,7 @@
 recursive = true
 max_depth = 0                   # 0 = 不限制
 include_hidden = false
-threads = 0                     # 0 = 自动检测 CPU 核数
+threads = 0                     # 0 = 自动，最多 4 个线程，手动最多 64 个
 dry_run = false
 
 [logging]

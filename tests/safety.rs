@@ -65,6 +65,32 @@ fn names(output: Output) -> Vec<String> {
 }
 
 #[test]
+fn external_exports_and_logs_do_not_enter_libraries_or_snapshots() {
+    for marker in [".muffin-root", "bootstrap.json"] {
+        let mut t = Fixture::new();
+        t.add("kept.jpg", b"original");
+        let managed = t.root.path().join("protected");
+        fs::create_dir(&managed).unwrap();
+        fs::write(managed.join(marker), b"reserved").unwrap();
+        let log = managed.join("file.log");
+        let output = t.cmd().arg("--log-file").arg(&log).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(!log.exists());
+        t.dst = managed.join("uncreated");
+        assert_eq!(t.cmd().output().unwrap().status.code(), Some(2));
+        assert!(!t.dst.exists());
+
+        t.dst = t.root.path().join("normal");
+        let month = t.dst.join("2023/11");
+        fs::create_dir_all(&month).unwrap();
+        let existing = month.join(marker);
+        fs::write(&existing, b"reserved").unwrap();
+        assert!(!t.cmd().output().unwrap().status.success());
+        assert_eq!(t.exported(), vec![existing]);
+    }
+}
+
+#[test]
 fn live_photo_backfill_and_different_partner() {
     let t = Fixture::new();
     t.add("a.jpg", b"image");

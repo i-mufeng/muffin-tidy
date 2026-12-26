@@ -4,6 +4,8 @@
 
 需要长期保存原件、筛选决定和历史版本时，可另行构建 [本地图库与脱机恢复工具](crates/tidy-catalog/README.md)。常规 `mtidy` 仍只执行目录整理。
 
+请将导出目录和日志放在图库及快照之外。从 v0.2.0 起，`mtidy` 会检查目标、生成的年月子目录及其上级目录中的 `.muffin-root` 和 `bootstrap.json`，避免误写受管文件。
+
 用 Rust 编写的跨平台媒体文件整理命令行工具。
 
 扫描源目录中的照片和视频，智能识别 iOS 实况照片与 Android 运动照片，通过内容哈希去重，并将文件按日期目录结构复制到目标位置 — **绝不修改源文件**。
@@ -111,7 +113,7 @@ output/
 | `--recursive` | true | 递归扫描子目录 |
 | `--max-depth` | 0（不限） | 最大递归深度 |
 | `--include-hidden` | false | 包含隐藏文件/目录 |
-| `--threads` | 0（自动） | 哈希计算并行线程数 |
+| `--threads` | 0（自动） | 哈希计算自动最多 4 个线程，手动指定最多 64 个 |
 | `--log-level` | info | error / warn / info / debug / trace |
 | `--log-format` | text | text / json |
 | `--log-file` | — | 同时输出日志到文件 |

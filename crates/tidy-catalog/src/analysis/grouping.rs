@@ -36,15 +36,12 @@ pub(super) fn scene(conn: &Connection, asset: &Asset, profile: &Profile) -> Resu
     let Some((source, offset, origin, batch, ordinal)) = record else {
         return Ok(None);
     };
-    let data:Option<String>=conn.prepare_cached(
+    let entry = conn.prepare_cached(
         "SELECT c.features FROM analysis_cache c JOIN files f ON c.file_id=f.file_id AND c.sha256=f.sha256
          WHERE c.file_id=? AND model_id=? AND preprocessing_rev=?")?
-        .query_row(params![file,profile.model_id,profile.preprocessing_rev],|r|r.get(0)).optional()?;
-    let cached = data.is_some();
-    let visual: Option<Visual> = data
-        .map(|s| serde_json::from_str(&s))
-        .transpose()?
-        .flatten();
+        .query_row(params![file,profile.model_id,profile.preprocessing_rev],|r|Ok(Visual::cached(r.get_ref(0)?))).optional()?.flatten();
+    let cached = entry.is_some();
+    let visual = entry.flatten();
     let device = visual
         .as_ref()
         .and_then(|v| v.device.clone())
