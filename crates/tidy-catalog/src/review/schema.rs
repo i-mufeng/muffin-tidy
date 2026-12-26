@@ -65,6 +65,10 @@ CREATE TABLE ai_history(
 // Nonportable controls and cache receipts. Added idempotently on opening
 // pre-P10 v4 libraries without changing any manifest column or user_version.
 pub(super) const LOCAL: &str = r#"
+CREATE TABLE IF NOT EXISTS preference_artifacts(
+ model_key TEXT PRIMARY KEY REFERENCES ai_model_runs(model_key) ON DELETE CASCADE,
+ payload BLOB NOT NULL
+) STRICT;
 CREATE TABLE IF NOT EXISTS review_runtime(
  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
  batch_limit INTEGER NOT NULL DEFAULT 0, count_limit INTEGER NOT NULL DEFAULT 0,

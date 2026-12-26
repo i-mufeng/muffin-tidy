@@ -59,7 +59,7 @@ mtidy-library upgrade INDEX MEDIA PLAN_DIGEST
 
 P9 的可选语义特征、缓存受理与 B/S/L 对照见[离线对照记录](SEMANTIC.md)。
 
-交互入口在桌面端。Rust 调用方可在展示建议前从中性浏览结果构造 [TrialPlan](src/analysis/trials.rs)。每个真实组是一条版本清单，`events` 可为空或与组数相等，相同编号合并拍摄事件，不能解除系统已有的关联。训练组必须恰好两张。开发集标注封存后可冻结一次 CPU 基线，测试集保持封存。先看推荐再打分只作为辅助反馈。升级前的历史曝光无法还原，旧模型停用并需重新评估。
+交互入口在桌面端。Rust 调用方可在展示建议前从中性浏览结果构造 [TrialPlan](src/analysis/trials.rs)。每个真实组是一条版本清单，`events` 可为空或与组数相等，相同编号合并拍摄事件，不能解除系统已有的关联。训练组必须恰好两张。开发集标注封存后可冻结一次 CPU 基线，测试集在冻结个人候选前保持封存。先看推荐再打分只作为辅助反馈。升级前的历史曝光无法还原，旧模型停用并需重新评估。
 
 [候选](src/analysis/shortlist.rs) 使用现有评分，保留未评分成员。跨页明确范围只投影勾选成员。返回建议前先记录展示，`exposure_seq` 独立于 `change_seq`，备份还要比较 `charge_seq`。快照包含人工分组、事件、偏好和已封存的报告。恢复后无法获知截止时间之后的展示，旧事件不可用于新盲评，未完成试验失效。合成基线在 [vision-v1](../../tests/fixtures/vision-v1/)。
 
@@ -74,3 +74,11 @@ P9 的可选语义特征、缓存受理与 B/S/L 对照见[离线对照记录](S
 | [intake::portable](src/intake/journal/portable.rs) | 记录设备枚举及逐项接收结果。重连重新授权，保留所有来源。设备回调不能替代手机端原件核验 |
 
 可运行 `cargo test --locked -p tidy-catalog --all-targets` 复测模拟传输、重启、迁移、回执重放和 JSONL 恢复。涉及独立物理盘或本地隔离 HTTPS 服务的测试单列，缺少对应环境时不会报告外部目标已验证。备份中包含私密的来源及目标信息，请保护整个备份目录。
+
+## 本地个人排序与静态第二意见
+
+[个人学习](src/analysis/personal.rs)只接收已封存的显式训练对。规则分支要求至少 30 个独立事件、100 对。语义分支要求 100 个事件、500 对和同一契约的归一化特征。先用 `preference_inputs(false)` 准备 CPU 分析，不展示推荐。用 `preference_prepare`、`Training::fit`、`preference_finish` 在原生边界外完成拟合计算，也可同步调用 `preference_fit`。语义模型会同时拟合同样本技术对照。两者都只创建未激活候选。
+
+[生命周期](src/analysis/preference.rs)以图库实例、模型键、明确看到的报告摘要与当前业务序号绑定切换。只有真正的独立留出资料才能用于正式验收。确认后 `preference_test` 一次性消耗所有有效静态测试事件，成功保存成绩后不能重跑。启用使用独立测试的新摘要，调用 `preference_activate`。一次只允许一种排序源。非 CPU 的 S03 需先手动回滚。新样本仅提示可更新，撤回依赖或混入其他事件会使相关结果失效。重建图库不恢复模型，旧快照中的未消费测试事件作废。
+
+[融合](src/analysis/fusion.rs)只对同一批静态候选计算第二意见。双图并列，三四张可看模拟融合。它没有发送、写入决定或发布的权限。[评估](src/analysis/validation.rs)按事件配对重采样，单独提供冻结候选消融和独立计时实验。合成用例见 [个人排序](tests/preference.rs) 和 [分析至恢复](tests/vision_chain.rs)。

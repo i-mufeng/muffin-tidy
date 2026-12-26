@@ -242,7 +242,7 @@ pub(in crate::analysis) fn guard_preference(
     Ok(())
 }
 
-pub(in crate::analysis) fn invalidate_if_linked(conn: &Connection) -> Result<()> {
+pub(crate) fn invalidate_if_linked(conn: &Connection) -> Result<()> {
     if !conn
         .prepare("SELECT 1 FROM ai_trials UNION ALL SELECT 1 FROM analysis_models LIMIT 1")?
         .exists([])?
@@ -266,8 +266,8 @@ pub(in crate::analysis) fn invalidate_if_linked(conn: &Connection) -> Result<()>
                 [trial],
             )?;
         }
-        reset_models(conn, false)?;
     }
+    super::super::preference::revalidate(conn, &graph)?;
     super::super::ranking::revalidate(conn, &graph)
 }
 

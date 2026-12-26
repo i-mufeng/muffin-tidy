@@ -4,11 +4,12 @@ use super::*;
 use evaluation::{Metrics, ReferenceGroup};
 
 mod events;
-pub(super) use events::{Events, guard_preference, invalidate_if_linked};
+pub(crate) use events::invalidate_if_linked;
+pub(super) use events::{Events, guard_preference};
 pub(crate) use events::{mark_history, reveal};
 
 const MOTION_PROTOCOL: &str = "vision-v1/motion-1/events-1";
-const PROTOCOL: &str = "vision-v1/rules-1/events-1";
+pub(super) const PROTOCOL: &str = "vision-v1/rules-1/events-1";
 
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE ai_trials(
@@ -111,6 +112,7 @@ pub(super) fn reset_models(conn: &Connection, clear: bool) -> Result<()> {
         [],
     )?;
     if clear {
+        conn.execute("DELETE FROM ai_model_runs", [])?;
         crate::review::clear_analysis(conn)?;
     }
     Ok(())
@@ -242,11 +244,25 @@ fn read_trial(conn: &Connection, key: &str, graph: &Events) -> Result<Trial> {
     read_membership(conn, key, graph, true)
 }
 
-fn read_membership(
+pub(super) fn read_membership(
     conn: &Connection,
     key: &str,
     graph: &Events,
     include_status: bool,
+) -> Result<Trial> {
+    read_checked(conn, key, graph, include_status, true)
+}
+
+// Rejections that postdate a seal must not rewrite historical preferences.
+pub(super) fn sealed_evidence(conn: &Connection, key: &str, graph: &Events) -> Result<Trial> {
+    read_checked(conn, key, graph, false, false)
+}
+fn read_checked(
+    conn: &Connection,
+    key: &str,
+    graph: &Events,
+    include_status: bool,
+    check_filter: bool,
 ) -> Result<Trial> {
     let (split,state,protocol,at,expected):(String,String,String,i64,String)=conn.query_row(
         "SELECT split,state,protocol,change_seq,membership_digest FROM ai_trials WHERE trial_id=?",
@@ -302,7 +318,8 @@ fn read_membership(
             || state == "retired"
             || (!member.blocked && state != "complete")
             || (trial.state == "open" && r.get::<_, Option<i64>>(11)? != Some(rev.decision_rev))
-            || (trial.state == "sealed"
+            || (check_filter
+                && trial.state == "sealed"
                 && trial.split == "dev"
                 && r.get::<_, Option<String>>(12)?
                     .is_none_or(|d| d == "reject"));
@@ -358,7 +375,7 @@ fn mutate(conn: &Connection, trial: &Trial, input: &TrialChoice, graph: &Events)
             "UPDATE ai_trials SET state='withdrawn',change_seq=? WHERE trial_id=?",
             params![version, key],
         )?;
-        reset_models(conn, false)?;
+        preference::revalidate(conn, graph)?;
         return Ok(());
     }
     ensure!(
@@ -443,9 +460,6 @@ fn mutate(conn: &Connection, trial: &Trial, input: &TrialChoice, graph: &Events)
             params![key,input.group_id,input.action,input.first,serde_json::to_string(&acceptable)?,
                 serde_json::to_string(&input.required)?,input.elapsed_ms,version])?;
     }
-    if group.status != "pending" {
-        reset_models(conn, false)?;
-    }
     let sealed = trial
         .groups
         .iter()
@@ -454,6 +468,9 @@ fn mutate(conn: &Connection, trial: &Trial, input: &TrialChoice, graph: &Events)
         "UPDATE ai_trials SET state=?,change_seq=? WHERE trial_id=?",
         params![if sealed { "sealed" } else { "open" }, version, key],
     )?;
+    if group.status != "pending" {
+        preference::revalidate(conn, graph)?;
+    }
     Ok(())
 }
 
@@ -604,7 +621,7 @@ impl Catalog {
     }
 }
 
-fn references(conn: &Connection, trial: &Trial) -> Result<Vec<ReferenceGroup>> {
+pub(super) fn references(conn: &Connection, trial: &Trial) -> Result<Vec<ReferenceGroup>> {
     let mut refs = Vec::new();
     for group in &trial.groups {
         let (first, a, r, skip): (Option<String>, String, String, bool) = conn.query_row(

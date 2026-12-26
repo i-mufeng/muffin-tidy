@@ -41,6 +41,11 @@ fn stats(conn: &Connection) -> Result<Evaluation> {
         "SELECT count(*) FILTER(WHERE kind='false_match'),count(*) FILTER(WHERE kind='missed_match') FROM analysis_feedback",
         [],|r|Ok((r.get(0)?,r.get(1)?)))?;
     Ok(Evaluation {
+        personal_active: conn
+            .prepare_cached(
+                "SELECT 1 FROM ai_model_runs WHERE active=1 AND revocation_reason IS NULL",
+            )?
+            .exists([])?,
         has_models: conn
             .prepare_cached("SELECT 1 FROM analysis_models WHERE trained_seq>=0 LIMIT 1")?
             .exists([])?,
@@ -80,6 +85,7 @@ pub(super) fn model(
     m.evaluation.missed_matches = current.missed_matches;
     m.evaluation.active = active;
     m.evaluation.has_models = current.has_models;
+    m.evaluation.personal_active = current.personal_active;
     if !active && trained != seq(conn)? {
         m.evaluation.eligible = false;
     }

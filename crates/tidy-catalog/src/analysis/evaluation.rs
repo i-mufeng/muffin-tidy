@@ -51,6 +51,11 @@ pub struct GroupDetail {
     pub merged: bool,
     /// Inclusion of the first choice in the original shortlist.
     pub hit: Option<bool>,
+    // P12 diagnostics are omitted on older v1 frozen reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub none_shortlisted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_required_missed: Option<bool>,
     pub required_missed: usize,
 }
 
@@ -248,6 +253,8 @@ pub fn evaluate(references: &[ReferenceGroup], predictions: &[Prediction]) -> Re
             split,
             merged: false, // Filled after counting overlaps with every reference.
             hit: shortlisted,
+            none_shortlisted: None,
+            all_required_missed: None,
             required_missed: r.required.iter().filter(|id| !selected(id)).count(),
         });
         if r.skip {

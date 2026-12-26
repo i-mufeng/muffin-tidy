@@ -393,6 +393,7 @@ fn blind_event_is_not_training_data_and_a_better_candidate_requires_activation()
     let (_temp, mut c) = library()?;
     let p = Profile::default();
     let mut preferred = String::new();
+    let mut sets = vec![];
     for n in 0..5 {
         let a = ingest(&mut c, &format!("burst-{n}"), &["a.jpg", "b.jpg", "c.jpg"])?;
         analyze(&mut c, &a[0], Some(&frame(50, 14)), &p)?;
@@ -404,6 +405,7 @@ fn blind_event_is_not_training_data_and_a_better_candidate_requires_activation()
         if n >= 3 {
             edit(&mut c, "prefer", &a[1..], Some(a[1].asset_id.clone()))?;
         }
+        sets.push(a);
     }
     let unchanged = c.matching(&Default::default())?;
     let version = c.change_seq()?;
@@ -439,6 +441,16 @@ fn blind_event_is_not_training_data_and_a_better_candidate_requires_activation()
     let inactive = c.suggestions(&Query::default(), &other)?;
     assert!(inactive.evaluation.candidate_id.is_none() && inactive.evaluation.has_models);
     assert!(score(&active) > score(&baseline));
+    assert_eq!(c.preference_status()?.source, "s03");
+    // CPU-only challengers must not silently replace a non-CPU S03 baseline.
+    for a in sets {
+        analyze(&mut c, &a[0], Some(&frame(50, 14)), &other)?;
+        analyze(&mut c, &a[1], Some(&frame(128, 49)), &other)?;
+        analyze(&mut c, &a[2], Some(&frame(85, 28)), &other)?;
+    }
+    let switched = c.train_analysis("other-s03", version, &other)?;
+    edit(&mut c, "activate", &[], switched.candidate_id)?;
+    assert_eq!(c.preference_status()?.source, "other_s03");
     edit(&mut c, "rollback", &[], None)?;
     let restored = view(&c)?;
     assert_eq!(score(&restored), score(&baseline));

@@ -157,7 +157,7 @@ fn annotate(members: &mut [CandidateMember], pin: Option<&str>) {
     }
 }
 
-fn project(rows: &[Row], group: Group, personal: bool) -> Result<CandidateGroup> {
+pub(super) fn project(rows: &[Row], group: Group, personal: bool) -> Result<CandidateGroup> {
     let details = group
         .indices
         .iter()
@@ -208,7 +208,7 @@ fn project(rows: &[Row], group: Group, personal: bool) -> Result<CandidateGroup>
     })
 }
 
-fn select(
+pub(super) fn select(
     members: &mut [CandidateMember],
     pinned_id: Option<&str>,
     personal: bool,
@@ -375,7 +375,8 @@ impl Catalog {
         }
         ensure!(requested.is_empty(), "勾选成员不在当前筛选内");
         let (_, weights) = ranking::model(&tx, profile)?;
-        let (rows, groups) = group_rows(&tx, assets, profile, weights, true)?;
+        let (mut rows, groups) = group_rows(&tx, assets, profile, weights, true)?;
+        let personal = preference::apply_active(&tx, profile, &mut rows, &groups)?;
         let mut visible = Vec::new();
         for mut g in groups {
             if !g.indices.iter().any(|i| included.contains(i)) {
@@ -383,7 +384,7 @@ impl Catalog {
             }
             let identity = g.identity(&rows)?;
             g.indices.retain(|i| included.contains(i));
-            let mut view = project(&rows, g, weights.is_some())?;
+            let mut view = project(&rows, g, weights.is_some() || personal)?;
             view.group_id = identity;
             visible.push(view);
         }
@@ -427,8 +428,10 @@ impl Catalog {
         ensure!((1..=256).contains(&query.limit), "页长应为 1–256");
         let tx = self.conn.unchecked_transaction()?;
         let version = seq(&tx)?;
-        let (evaluation, weights) = ranking::model(&tx, profile)?;
-        let (rows, groups) = group_rows(&tx, self.matching(query)?, profile, weights, true)?;
+        let (mut evaluation, weights) = ranking::model(&tx, profile)?;
+        let (mut rows, groups) = group_rows(&tx, self.matching(query)?, profile, weights, true)?;
+        let personal = preference::apply_active(&tx, profile, &mut rows, &groups)?;
+        evaluation.personal_active |= personal;
         let analyzed = rows.iter().filter(|r| r.card.score.is_some()).count();
         let total = groups.len();
         let settings = settings(&tx)?;
@@ -456,7 +459,7 @@ impl Catalog {
             } else if index < query.offset || index - query.offset >= query.limit {
                 continue;
             }
-            let mut view = project(&rows, g, weights.is_some())?;
+            let mut view = project(&rows, g, weights.is_some() || personal)?;
             let hashes = view
                 .members
                 .iter()

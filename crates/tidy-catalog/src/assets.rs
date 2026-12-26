@@ -230,6 +230,7 @@ impl Catalog {
             remove_group(&tx, &group_id)?;
         }
         report.assets = ids.len();
+        crate::analysis::trials::invalidate_if_linked(&tx)?;
         tx.commit()?;
         Ok(report)
     }

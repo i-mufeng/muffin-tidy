@@ -95,7 +95,7 @@ pub(super) fn reset_after_restore(db: &Connection, version: i64) -> Result<()> {
         // evaluation or allow finishing a partially labelled trial on rollback.
         analysis::trials::mark_history(db)?;
         db.execute(
-            "UPDATE ai_trials SET state='invalid' WHERE state='open'",
+            "UPDATE ai_trials SET state='invalid' WHERE state='open' OR (state='sealed' AND split='test')",
             [],
         )?;
     }

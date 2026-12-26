@@ -154,16 +154,22 @@ pub struct Evaluation {
     pub eligible: bool,
     pub active: bool,
     #[serde(default)]
+    pub personal_active: bool,
+    #[serde(default)]
     pub has_models: bool,
     pub candidate_id: Option<String>,
 }
 
 pub mod evaluation;
+pub mod fusion;
 mod grouping;
+pub mod personal;
+pub mod preference;
 mod ranking;
 pub mod semantic;
 pub mod shortlist;
 pub mod trials;
+pub mod validation;
 mod visual;
 
 impl Profile {

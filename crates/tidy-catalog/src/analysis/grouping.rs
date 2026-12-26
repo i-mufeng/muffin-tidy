@@ -322,8 +322,9 @@ impl Catalog {
         profile.validate()?;
         ensure!((1..=256).contains(&query.limit), "页长应为 1–256");
         let tx = self.conn.unchecked_transaction()?;
-        let (evaluation, weights) = ranking::model(&tx, profile)?;
-        let (rows, groups) = group_rows(&tx, self.matching(query)?, profile, weights, true)?;
+        let (mut evaluation, weights) = ranking::model(&tx, profile)?;
+        let (mut rows, groups) = group_rows(&tx, self.matching(query)?, profile, weights, true)?;
+        evaluation.personal_active |= preference::apply_active(&tx, profile, &mut rows, &groups)?;
         let analyzed = rows.iter().filter(|r| r.card.score.is_some()).count();
         let total = groups.len();
         let groups = groups
